@@ -1,0 +1,952 @@
+package project
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/petal-labs/cortex/v2/pkg/cortex"
+	"github.com/petal-labs/cortex/v2/pkg/types"
+)
+
+// Engine orchestrates Folio's Project layer on top of Cortex's public Go SDK.
+type Engine struct {
+	client        *cortex.Client
+	hasEmbeddings bool
+
+	mu               sync.RWMutex
+	notesCollections map[string]string // namespace -> collectionID
+}
+
+// EngineOpts configures a Project Engine.
+type EngineOpts struct {
+	HasEmbeddings bool
+}
+
+// NewEngine creates a new Project Engine backed by a Cortex SDK client.
+func NewEngine(client *cortex.Client, opts *EngineOpts) (*Engine, error) {
+	if client == nil {
+		return nil, fmt.Errorf("%w: cortex client is required", ErrInvalidInput)
+	}
+	var hasEmb bool
+	if opts != nil {
+		hasEmb = opts.HasEmbeddings
+	}
+	return &Engine{
+		client:           client,
+		hasEmbeddings:    hasEmb,
+		notesCollections: make(map[string]string),
+	}, nil
+}
+
+// Init explicitly registers a new project. Returns ErrAlreadyExists if the slug is taken.
+func (e *Engine) Init(ctx context.Context, in InitInput) (*ProjectMeta, error) {
+	slug, err := NormalizeSlug(in.Slug)
+	if err != nil {
+		return nil, err
+	}
+
+	existing, err := e.getRegistryEntry(ctx, slug)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	if existing != nil {
+		return nil, fmt.Errorf("%w: project %q already exists", ErrAlreadyExists, slug)
+	}
+
+	agent := normalizeAgent(in.Agent)
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		name = slug
+	}
+
+	now := time.Now().UTC()
+	meta := ProjectMeta{
+		Slug:      slug,
+		Name:      name,
+		Namespace: slug,
+		Goal:      strings.TrimSpace(in.Goal),
+		Status:    StatusActive,
+		Tags:      cleanTags(in.Tags),
+		CreatedAt: now,
+		UpdatedAt: now,
+		UpdatedBy: agent,
+	}
+
+	if err := e.saveProjectMeta(ctx, meta, agent); err != nil {
+		return nil, err
+	}
+
+	logMsg := fmt.Sprintf("Project initialized (%s)", meta.Name)
+	if meta.Goal != "" {
+		logMsg = fmt.Sprintf("Project initialized (%s): %s", meta.Name, truncateInline(meta.Goal, 160))
+	}
+	_ = e.appendLog(ctx, meta.Namespace, agent, string(KindGoal), "init", logMsg)
+
+	return &meta, nil
+}
+
+// Resolve looks up a registered project by slug.
+func (e *Engine) Resolve(ctx context.Context, slug string) (*ProjectMeta, error) {
+	normSlug, err := NormalizeSlug(slug)
+	if err != nil {
+		return nil, err
+	}
+	return e.getRegistryEntry(ctx, normSlug)
+}
+
+// List returns registered projects filtered by status ("active", "archived", or "all"),
+// sorted by UpdatedAt descending.
+func (e *Engine) List(ctx context.Context, opts *ListOpts) ([]ProjectMeta, error) {
+	statusFilter := "active"
+	if opts != nil && strings.TrimSpace(opts.Status) != "" {
+		statusFilter = strings.ToLower(strings.TrimSpace(opts.Status))
+	}
+	switch statusFilter {
+	case "active", "archived", "all":
+	default:
+		return nil, fmt.Errorf("%w: status must be active, archived, or all (got %q)", ErrInvalidInput, statusFilter)
+	}
+
+	keys, err := e.listAllKeys(ctx, RegistryNamespace, RegistryKeyPrefix)
+	if err != nil {
+		return nil, err
+	}
+
+	projects := make([]ProjectMeta, 0, len(keys))
+	for _, k := range keys {
+		res, err := e.client.Context().Get(ctx, RegistryNamespace, k, nil)
+		if err != nil || !res.Exists {
+			continue
+		}
+		meta, err := decodeContextValue[ProjectMeta](res.Value)
+		if err != nil {
+			continue
+		}
+		if meta.Status == "" {
+			meta.Status = StatusActive
+		}
+		if statusFilter != "all" && string(meta.Status) != statusFilter {
+			continue
+		}
+		projects = append(projects, meta)
+	}
+
+	sort.Slice(projects, func(i, j int) bool {
+		if !projects[i].UpdatedAt.Equal(projects[j].UpdatedAt) {
+			return projects[i].UpdatedAt.After(projects[j].UpdatedAt)
+		}
+		return projects[i].Slug < projects[j].Slug
+	})
+
+	return projects, nil
+}
+
+// Rename updates a project's slug and/or display name in O(1) without moving
+// any data in the underlying Cortex namespace.
+func (e *Engine) Rename(ctx context.Context, in RenameInput) (*ProjectMeta, error) {
+	oldSlug, err := NormalizeSlug(in.OldSlug)
+	if err != nil {
+		return nil, err
+	}
+
+	meta, err := e.getRegistryEntry(ctx, oldSlug)
+	if err != nil {
+		return nil, err
+	}
+
+	newSlug := oldSlug
+	if strings.TrimSpace(in.NewSlug) != "" {
+		newSlug, err = NormalizeSlug(in.NewSlug)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if newSlug != oldSlug {
+		if collision, err := e.getRegistryEntry(ctx, newSlug); err == nil && collision != nil {
+			return nil, fmt.Errorf("%w: target slug %q is already in use", ErrAlreadyExists, newSlug)
+		} else if err != nil && !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+	}
+
+	newName := meta.Name
+	if strings.TrimSpace(in.NewName) != "" {
+		newName = strings.TrimSpace(in.NewName)
+	} else if newSlug != oldSlug && meta.Name == oldSlug {
+		newName = newSlug
+	}
+
+	agent := normalizeAgent(in.Agent)
+	meta.Slug = newSlug
+	meta.Name = newName
+	meta.UpdatedAt = time.Now().UTC()
+	meta.UpdatedBy = agent
+
+	if err := e.saveProjectMeta(ctx, *meta, agent); err != nil {
+		return nil, err
+	}
+
+	if newSlug != oldSlug {
+		if err := e.client.Context().Delete(ctx, RegistryNamespace, RegistryKeyPrefix+oldSlug, nil); err != nil && !errors.Is(err, cortex.ErrNotFound) {
+			return nil, fmt.Errorf("remove old registry key: %w", err)
+		}
+	}
+
+	_ = e.appendLog(ctx, meta.Namespace, agent, "rename", newSlug,
+		fmt.Sprintf("Project renamed: slug %q -> %q, name %q", oldSlug, newSlug, newName))
+
+	return meta, nil
+}
+
+// Update routes a project update (goal, decision, task, fact, note, handoff)
+// to the right Cortex primitive, auto-creating the project if it does not yet exist.
+func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, error) {
+	slug, err := NormalizeSlug(in.Project)
+	if err != nil {
+		return nil, err
+	}
+	content := strings.TrimSpace(in.Content)
+	if content == "" {
+		return nil, fmt.Errorf("%w: content cannot be empty", ErrInvalidInput)
+	}
+
+	kind := UpdateKind(strings.ToLower(strings.TrimSpace(string(in.Kind))))
+	switch kind {
+	case KindGoal, KindDecision, KindTask, KindFact, KindNote, KindHandoff:
+	default:
+		return nil, fmt.Errorf("%w: unsupported kind %q (supported: goal, decision, task, fact, note, handoff)", ErrInvalidInput, in.Kind)
+	}
+
+	agent := normalizeAgent(in.Agent)
+	now := time.Now().UTC()
+
+	// Validate goal status up front before auto-creating a project.
+	var goalStatus ProjectStatus
+	if kind == KindGoal && strings.TrimSpace(in.Status) != "" {
+		st := ProjectStatus(strings.ToLower(strings.TrimSpace(in.Status)))
+		switch st {
+		case StatusActive, StatusArchived:
+			goalStatus = st
+		default:
+			return nil, fmt.Errorf("%w: invalid project status %q (supported: active, archived)", ErrInvalidInput, in.Status)
+		}
+	}
+
+	// Resolve or auto-create project.
+	meta, err := e.getRegistryEntry(ctx, slug)
+	createdProject := false
+	if errors.Is(err, ErrNotFound) {
+		displayName := strings.TrimSpace(in.Title)
+		if displayName == "" || kind != KindGoal {
+			displayName = slug
+		}
+		initialStatus := StatusActive
+		if goalStatus != "" {
+			initialStatus = goalStatus
+		}
+		meta = &ProjectMeta{
+			Slug:      slug,
+			Name:      displayName,
+			Namespace: slug,
+			Status:    initialStatus,
+			Tags:      cleanTags(in.Tags),
+			CreatedAt: now,
+			UpdatedAt: now,
+			UpdatedBy: agent,
+		}
+		if kind == KindGoal {
+			meta.Goal = content
+		}
+		if err := e.saveProjectMeta(ctx, *meta, agent); err != nil {
+			return nil, err
+		}
+		createdProject = true
+	} else if err != nil {
+		return nil, err
+	}
+
+	ns := meta.Namespace
+	res := &UpdateResult{
+		Project:        meta.Slug,
+		Namespace:      ns,
+		CreatedProject: createdProject,
+		Kind:           kind,
+		Agent:          agent,
+		UpdatedAt:      now,
+	}
+
+	switch kind {
+	case KindGoal:
+		if createdProject {
+			res.Key = MetaKey
+			res.Version = 1
+			res.PreviousVersion = 0
+		} else {
+			if t := strings.TrimSpace(in.Title); t != "" {
+				meta.Name = t
+			}
+			meta.Goal = content
+			if goalStatus != "" {
+				meta.Status = goalStatus
+			}
+			if len(in.Tags) > 0 {
+				meta.Tags = cleanTags(in.Tags)
+			}
+			meta.UpdatedAt = now
+			meta.UpdatedBy = agent
+
+			setRes, err := e.setContextWithConflict(ctx, ns, MetaKey, *meta, agent, in.ExpectedVersion)
+			if err != nil {
+				return nil, err
+			}
+			if err := e.saveRegistryEntry(ctx, *meta, agent); err != nil {
+				return nil, err
+			}
+			res.Key = MetaKey
+			res.Version = setRes.Version
+			res.PreviousVersion = setRes.PreviousVersion
+		}
+		_ = e.appendLog(ctx, ns, agent, string(KindGoal), meta.Slug,
+			fmt.Sprintf("Goal updated: %s", truncateInline(content, 180)))
+
+	case KindDecision:
+		key, err := resolveItemKey(in.Key, content)
+		if err != nil {
+			return nil, err
+		}
+		status := DecisionActive
+		if st := strings.ToLower(strings.TrimSpace(in.Status)); st != "" {
+			switch DecisionStatus(st) {
+			case DecisionActive, DecisionSuperseded:
+				status = DecisionStatus(st)
+			default:
+				return nil, fmt.Errorf("%w: invalid decision status %q (supported: active, superseded)", ErrInvalidInput, in.Status)
+			}
+		}
+		dec := Decision{
+			Key:       key,
+			Statement: content,
+			Rationale: strings.TrimSpace(in.Rationale),
+			Status:    status,
+			Agent:     agent,
+			UpdatedAt: now,
+		}
+		fullKey := DecisionPrefix + key
+		setRes, err := e.setContextWithConflict(ctx, ns, fullKey, dec, agent, in.ExpectedVersion)
+		if err != nil {
+			return nil, err
+		}
+		res.Key = key
+		res.Version = setRes.Version
+		res.PreviousVersion = setRes.PreviousVersion
+		_ = e.touchProject(ctx, meta, agent, now)
+		_ = e.appendLog(ctx, ns, agent, string(KindDecision), key,
+			fmt.Sprintf("Decision [%s] (%s): %s", key, status, truncateInline(content, 180)))
+
+	case KindTask:
+		key, err := resolveItemKey(in.Key, content)
+		if err != nil {
+			return nil, err
+		}
+		status := TaskOpen
+		if st := strings.ToLower(strings.TrimSpace(in.Status)); st != "" {
+			switch TaskStatus(st) {
+			case TaskOpen, TaskInProgress, TaskDone, TaskBlocked:
+				status = TaskStatus(st)
+			default:
+				return nil, fmt.Errorf("%w: invalid task status %q (supported: open, in_progress, done, blocked)", ErrInvalidInput, in.Status)
+			}
+		}
+		title := strings.TrimSpace(in.Title)
+		notes := ""
+		if title == "" {
+			title = content
+		} else {
+			notes = content
+		}
+		task := Task{
+			Key:       key,
+			Title:     title,
+			Status:    status,
+			Notes:     notes,
+			Owner:     strings.TrimSpace(in.Owner),
+			Agent:     agent,
+			UpdatedAt: now,
+		}
+		fullKey := TaskPrefix + key
+		setRes, err := e.setContextWithConflict(ctx, ns, fullKey, task, agent, in.ExpectedVersion)
+		if err != nil {
+			return nil, err
+		}
+		res.Key = key
+		res.Version = setRes.Version
+		res.PreviousVersion = setRes.PreviousVersion
+		_ = e.touchProject(ctx, meta, agent, now)
+		_ = e.appendLog(ctx, ns, agent, string(KindTask), key,
+			fmt.Sprintf("Task [%s] (%s): %s", key, status, truncateInline(title, 180)))
+
+	case KindFact:
+		key, err := resolveItemKey(in.Key, content)
+		if err != nil {
+			return nil, err
+		}
+		fact := Fact{
+			Key:       key,
+			Content:   content,
+			Category:  strings.TrimSpace(in.Category),
+			Agent:     agent,
+			UpdatedAt: now,
+		}
+		fullKey := FactPrefix + key
+		setRes, err := e.setContextWithConflict(ctx, ns, fullKey, fact, agent, in.ExpectedVersion)
+		if err != nil {
+			return nil, err
+		}
+		res.Key = key
+		res.Version = setRes.Version
+		res.PreviousVersion = setRes.PreviousVersion
+		_ = e.touchProject(ctx, meta, agent, now)
+		_ = e.appendLog(ctx, ns, agent, string(KindFact), key,
+			fmt.Sprintf("Fact [%s]: %s", key, truncateInline(content, 180)))
+
+	case KindNote:
+		colID, err := e.ensureNotesCollection(ctx, ns)
+		if err != nil {
+			return nil, err
+		}
+		title := strings.TrimSpace(in.Title)
+		if title == "" {
+			if strings.TrimSpace(in.Key) != "" {
+				title = strings.TrimSpace(in.Key)
+			} else {
+				title = firstLineTitle(content, 80)
+			}
+		}
+		key, _ := resolveItemKey(in.Key, title)
+		metaMap := map[string]string{
+			"agent": agent,
+			"kind":  string(KindNote),
+		}
+		if key != "" {
+			metaMap["key"] = key
+		}
+		ingestRes, err := e.client.Knowledge().Ingest(ctx, ns, colID, content, &cortex.IngestOpts{
+			Title:       title,
+			Source:      "agent:" + agent,
+			ContentType: "text/markdown",
+			Metadata:    metaMap,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("ingest note: %w", err)
+		}
+		// Maintain a lightweight index entry so zero-embedding recall can still
+		// search notes via Knowledge.GetDocument without writing fake vectors.
+		_, _ = e.client.Context().Set(ctx, ns, NotePrefix+ingestRes.DocumentID, noteIndexEntry{
+			DocumentID: ingestRes.DocumentID,
+			Key:        key,
+			Title:      title,
+			Source:     "agent:" + agent,
+			Agent:      agent,
+			UpdatedAt:  now,
+		}, &cortex.ContextSetOpts{UpdatedBy: agent})
+
+		res.Key = key
+		res.DocumentID = ingestRes.DocumentID
+		_ = e.touchProject(ctx, meta, agent, now)
+		_ = e.appendLog(ctx, ns, agent, string(KindNote), key,
+			fmt.Sprintf("Note saved: %q (doc:%s)", title, ingestRes.DocumentID))
+
+	case KindHandoff:
+		key := strings.TrimSpace(in.Key)
+		if err := e.appendLog(ctx, ns, agent, string(KindHandoff), key, content); err != nil {
+			return nil, err
+		}
+		res.Key = key
+		_ = e.touchProject(ctx, meta, agent, now)
+	}
+
+	return res, nil
+}
+
+// Forget removes a stale task/fact or marks a decision as superseded (unless HardDelete is true).
+func (e *Engine) Forget(ctx context.Context, in ForgetInput) (*ForgetResult, error) {
+	meta, err := e.Resolve(ctx, in.Project)
+	if err != nil {
+		return nil, err
+	}
+
+	kind := UpdateKind(strings.ToLower(strings.TrimSpace(string(in.Kind))))
+	key, err := NormalizeKey(in.Key)
+	if err != nil {
+		return nil, err
+	}
+	agent := normalizeAgent(in.Agent)
+	ns := meta.Namespace
+	now := time.Now().UTC()
+
+	var fullKey string
+	switch kind {
+	case KindDecision:
+		fullKey = DecisionPrefix + key
+	case KindTask:
+		fullKey = TaskPrefix + key
+	case KindFact:
+		fullKey = FactPrefix + key
+	default:
+		return nil, fmt.Errorf("%w: project_forget supports decision, task, or fact (got %q)", ErrInvalidInput, in.Kind)
+	}
+
+	existing, err := e.client.Context().Get(ctx, ns, fullKey, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !existing.Exists {
+		return nil, fmt.Errorf("%w: %s %q does not exist in project %q", ErrNotFound, kind, key, meta.Slug)
+	}
+
+	action := "deleted"
+	if kind == KindDecision && !in.HardDelete {
+		dec, err := decodeContextValue[Decision](existing.Value)
+		if err != nil {
+			return nil, err
+		}
+		dec.Status = DecisionSuperseded
+		dec.Agent = agent
+		dec.UpdatedAt = now
+		if r := strings.TrimSpace(in.Reason); r != "" {
+			if dec.Rationale != "" {
+				dec.Rationale += " | Superseded: " + r
+			} else {
+				dec.Rationale = "Superseded: " + r
+			}
+		}
+		if _, err := e.client.Context().Set(ctx, ns, fullKey, dec, &cortex.ContextSetOpts{UpdatedBy: agent}); err != nil {
+			return nil, err
+		}
+		action = "superseded"
+	} else {
+		if err := e.client.Context().Delete(ctx, ns, fullKey, nil); err != nil {
+			return nil, err
+		}
+	}
+
+	_ = e.touchProject(ctx, meta, agent, now)
+	logMsg := fmt.Sprintf("%s [%s] %s", capitalizeFirst(string(kind)), key, action)
+	if r := strings.TrimSpace(in.Reason); r != "" {
+		logMsg += ": " + truncateInline(r, 160)
+	}
+	_ = e.appendLog(ctx, ns, agent, "forget", key, logMsg)
+
+	return &ForgetResult{
+		Project: meta.Slug,
+		Kind:    kind,
+		Key:     key,
+		Action:  action,
+		Agent:   agent,
+	}, nil
+}
+
+// Log returns the most recent cross-agent activity entries for a project.
+func (e *Engine) Log(ctx context.Context, slug string, limit int) ([]ActivityEntry, string, error) {
+	meta, err := e.Resolve(ctx, slug)
+	if err != nil {
+		return nil, "", err
+	}
+	if limit <= 0 {
+		limit = DefaultRecentLimit
+	}
+	return e.readActivityLog(ctx, meta.Namespace, limit)
+}
+
+func (e *Engine) getRegistryEntry(ctx context.Context, slug string) (*ProjectMeta, error) {
+	res, err := e.client.Context().Get(ctx, RegistryNamespace, RegistryKeyPrefix+slug, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !res.Exists {
+		return nil, fmt.Errorf("%w: project %q", ErrNotFound, slug)
+	}
+	meta, err := decodeContextValue[ProjectMeta](res.Value)
+	if err != nil {
+		return nil, fmt.Errorf("decode project registry entry %q: %w", slug, err)
+	}
+	if meta.Namespace == "" {
+		meta.Namespace = meta.Slug
+	}
+	if meta.Status == "" {
+		meta.Status = StatusActive
+	}
+	return &meta, nil
+}
+
+func (e *Engine) saveProjectMeta(ctx context.Context, meta ProjectMeta, agent string) error {
+	if _, err := e.client.Context().Set(ctx, meta.Namespace, MetaKey, meta, &cortex.ContextSetOpts{UpdatedBy: agent}); err != nil {
+		return fmt.Errorf("save project meta: %w", err)
+	}
+	return e.saveRegistryEntry(ctx, meta, agent)
+}
+
+func (e *Engine) saveRegistryEntry(ctx context.Context, meta ProjectMeta, agent string) error {
+	if _, err := e.client.Context().Set(ctx, RegistryNamespace, RegistryKeyPrefix+meta.Slug, meta, &cortex.ContextSetOpts{UpdatedBy: agent}); err != nil {
+		return fmt.Errorf("save project registry: %w", err)
+	}
+	return nil
+}
+
+func (e *Engine) touchProject(ctx context.Context, meta *ProjectMeta, agent string, now time.Time) error {
+	meta.UpdatedAt = now
+	meta.UpdatedBy = agent
+	return e.saveProjectMeta(ctx, *meta, agent)
+}
+
+func (e *Engine) setContextWithConflict(ctx context.Context, ns, key string, val any, agent string, expectedVersion *int64) (*cortex.ContextSetResult, error) {
+	res, err := e.client.Context().Set(ctx, ns, key, val, &cortex.ContextSetOpts{
+		ExpectedVersion: expectedVersion,
+		UpdatedBy:       agent,
+	})
+	if err != nil {
+		if errors.Is(err, cortex.ErrVersionConflict) && expectedVersion != nil {
+			curr, getErr := e.client.Context().Get(ctx, ns, key, nil)
+			if getErr == nil && curr.Exists {
+				return nil, &VersionConflictError{
+					Key:            key,
+					Expected:       *expectedVersion,
+					CurrentVersion: curr.Version,
+					CurrentValue:   curr.Value,
+					CurrentAgent:   extractAgentFromValue(curr.Value),
+				}
+			}
+			return nil, fmt.Errorf("%w: %v", ErrVersionConflict, err)
+		}
+		return nil, err
+	}
+	return res, nil
+}
+
+func (e *Engine) appendLog(ctx context.Context, ns, agent, kind, key, content string) error {
+	meta := map[string]string{
+		"agent": agent,
+		"kind":  kind,
+	}
+	if key != "" {
+		meta["key"] = key
+	}
+	_, err := e.client.Conversation().Append(ctx, ns, LogThreadID, "assistant", content, &cortex.AppendOpts{
+		Metadata:      meta,
+		SkipEmbedding: !e.hasEmbeddings,
+	})
+	return err
+}
+
+func (e *Engine) readActivityLog(ctx context.Context, ns string, limit int) ([]ActivityEntry, string, error) {
+	hist, err := e.client.Conversation().History(ctx, ns, LogThreadID, &cortex.HistoryOpts{
+		LastN:             limit,
+		IncludeSummary:    true,
+		SkipAutoSummarize: true,
+	})
+	if err != nil {
+		if errors.Is(err, cortex.ErrNotFound) {
+			return []ActivityEntry{}, "", nil
+		}
+		return nil, "", err
+	}
+
+	entries := make([]ActivityEntry, 0, len(hist.Messages))
+	for _, m := range hist.Messages {
+		entries = append(entries, ActivityEntry{
+			Timestamp: m.CreatedAt,
+			Agent:     m.Metadata["agent"],
+			Kind:      m.Metadata["kind"],
+			Key:       m.Metadata["key"],
+			Content:   m.Content,
+		})
+	}
+	return entries, hist.Summary, nil
+}
+
+func (e *Engine) ensureNotesCollection(ctx context.Context, ns string) (string, error) {
+	e.mu.RLock()
+	if id, ok := e.notesCollections[ns]; ok && id != "" {
+		e.mu.RUnlock()
+		return id, nil
+	}
+	e.mu.RUnlock()
+
+	cursor := ""
+	for range 20 {
+		cols, next, err := e.client.Knowledge().ListCollections(ctx, ns, cursor, 50)
+		if err != nil {
+			return "", err
+		}
+		for _, c := range cols {
+			if c.Name == NotesCollection {
+				e.mu.Lock()
+				e.notesCollections[ns] = c.ID
+				e.mu.Unlock()
+				return c.ID, nil
+			}
+		}
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+
+	col, err := e.client.Knowledge().CreateCollection(ctx, ns, cortex.CreateCollectionOpts{
+		Name:        NotesCollection,
+		Description: "Project notes, research, and specs",
+	})
+	if err != nil {
+		return "", err
+	}
+
+	e.mu.Lock()
+	e.notesCollections[ns] = col.ID
+	e.mu.Unlock()
+	return col.ID, nil
+}
+
+func (e *Engine) listAllKeys(ctx context.Context, ns, prefix string) ([]string, error) {
+	p := prefix
+	var all []string
+	cursor := ""
+	for range 20 {
+		res, err := e.client.Context().List(ctx, ns, &cortex.ContextListOpts{
+			Prefix: &p,
+			Cursor: cursor,
+			Limit:  100,
+		})
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, res.Keys...)
+		if res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+	return all, nil
+}
+
+func (e *Engine) listDecisions(ctx context.Context, ns string) ([]Decision, error) {
+	keys, err := e.listAllKeys(ctx, ns, DecisionPrefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Decision, 0, len(keys))
+	for _, k := range keys {
+		res, err := e.client.Context().Get(ctx, ns, k, nil)
+		if err != nil || !res.Exists {
+			continue
+		}
+		dec, err := decodeContextValue[Decision](res.Value)
+		if err != nil {
+			continue
+		}
+		if dec.Key == "" {
+			dec.Key = strings.TrimPrefix(k, DecisionPrefix)
+		}
+		if dec.Status == "" {
+			dec.Status = DecisionActive
+		}
+		dec.Version = res.Version
+		if dec.UpdatedAt.IsZero() {
+			dec.UpdatedAt = res.UpdatedAt
+		}
+		out = append(out, dec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out, nil
+}
+
+func (e *Engine) listTasks(ctx context.Context, ns string) ([]Task, error) {
+	keys, err := e.listAllKeys(ctx, ns, TaskPrefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Task, 0, len(keys))
+	for _, k := range keys {
+		res, err := e.client.Context().Get(ctx, ns, k, nil)
+		if err != nil || !res.Exists {
+			continue
+		}
+		t, err := decodeContextValue[Task](res.Value)
+		if err != nil {
+			continue
+		}
+		if t.Key == "" {
+			t.Key = strings.TrimPrefix(k, TaskPrefix)
+		}
+		if t.Status == "" {
+			t.Status = TaskOpen
+		}
+		t.Version = res.Version
+		if t.UpdatedAt.IsZero() {
+			t.UpdatedAt = res.UpdatedAt
+		}
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out, nil
+}
+
+func (e *Engine) listFacts(ctx context.Context, ns string) ([]Fact, error) {
+	keys, err := e.listAllKeys(ctx, ns, FactPrefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Fact, 0, len(keys))
+	for _, k := range keys {
+		res, err := e.client.Context().Get(ctx, ns, k, nil)
+		if err != nil || !res.Exists {
+			continue
+		}
+		f, err := decodeContextValue[Fact](res.Value)
+		if err != nil {
+			continue
+		}
+		if f.Key == "" {
+			f.Key = strings.TrimPrefix(k, FactPrefix)
+		}
+		f.Version = res.Version
+		if f.UpdatedAt.IsZero() {
+			f.UpdatedAt = res.UpdatedAt
+		}
+		out = append(out, f)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out, nil
+}
+
+func (e *Engine) topEntities(ctx context.Context, ns string, limit int) []EntitySummary {
+	res, err := e.client.Entity().List(ctx, ns, &cortex.EntityListOpts{
+		SortBy: types.EntitySortByMentionCount,
+		Limit:  limit,
+	})
+	if err != nil || res == nil {
+		return []EntitySummary{}
+	}
+	out := make([]EntitySummary, 0, len(res.Entities))
+	for _, ent := range res.Entities {
+		out = append(out, EntitySummary{
+			Name:         ent.Name,
+			Type:         string(ent.Type),
+			Summary:      ent.Summary,
+			MentionCount: ent.MentionCount,
+		})
+	}
+	return out
+}
+
+func decodeContextValue[T any](raw any) (T, error) {
+	var zero T
+	if raw == nil {
+		return zero, fmt.Errorf("nil value")
+	}
+	if typed, ok := raw.(T); ok {
+		return typed, nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return zero, err
+	}
+	var out T
+	if err := json.Unmarshal(b, &out); err != nil {
+		return zero, err
+	}
+	return out, nil
+}
+
+func resolveItemKey(explicit, content string) (string, error) {
+	if strings.TrimSpace(explicit) != "" {
+		return NormalizeKey(explicit)
+	}
+	return DeriveKey(content)
+}
+
+func normalizeAgent(agent string) string {
+	a := strings.TrimSpace(agent)
+	if a == "" {
+		return "unknown"
+	}
+	return a
+}
+
+func extractAgentFromValue(raw any) string {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return ""
+	}
+	for _, field := range []string{"agent", "updated_by"} {
+		if v, ok := m[field].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func cleanTags(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		t := strings.ToLower(strings.TrimSpace(raw))
+		if t == "" {
+			continue
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+func truncateInline(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= max {
+		return s
+	}
+	return strings.TrimSpace(s[:max-3]) + "..."
+}
+
+func firstLineTitle(content string, max int) string {
+	line := strings.TrimSpace(strings.SplitN(content, "\n", 2)[0])
+	line = strings.TrimLeft(line, "# ")
+	if line == "" {
+		return "Untitled Note"
+	}
+	return truncateInline(line, max)
+}
+
+func capitalizeFirst(s string) string {
+	if s == "" {
+		return ""
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}

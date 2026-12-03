@@ -1,0 +1,300 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/petal-labs/cortex/v2/pkg/cortex"
+	"github.com/petal-labs/cortex/v2/pkg/mcpauth"
+	"github.com/petal-labs/folio/internal/project"
+)
+
+func newTestServer(t *testing.T) *Server {
+	t.Helper()
+	client, err := cortex.Open(context.Background(), cortex.WithSQLite(t.TempDir()))
+	if err != nil {
+		t.Fatalf("cortex.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	eng, err := project.NewEngine(client, &project.EngineOpts{HasEmbeddings: false})
+	if err != nil {
+		t.Fatalf("project.NewEngine: %v", err)
+	}
+	srv, err := New(Config{Name: "folio-test", Version: "0.1.0"}, eng)
+	if err != nil {
+		t.Fatalf("mcpserver.New: %v", err)
+	}
+	return srv
+}
+
+func TestExactlyFiveToolsAndEndToEndFlow(t *testing.T) {
+	srv := newTestServer(t)
+
+	// Verify MCP tools/list exposes exactly the 5 Folio tools.
+	listReq := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	rawResp := srv.MCPServer().HandleMessage(context.Background(), []byte(listReq))
+	b, err := json.Marshal(rawResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(b, &parsed); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	if len(parsed.Result.Tools) != 5 {
+		t.Fatalf("expected exactly 5 tools, got %d: %+v", len(parsed.Result.Tools), parsed.Result.Tools)
+	}
+
+	// Simulate an authenticated caller ("claude-code") via mcpauth Principal.
+	ctx := mcpauth.WithPrincipal(context.Background(), &mcpauth.Principal{
+		Subject:    "claude-code",
+		AuthMethod: "static_token",
+	})
+
+	// 1. project_update (auto-creates project + attributes automatically to claude-code)
+	res, err := srv.handleProjectUpdate(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "project_update",
+			Arguments: map[string]any{
+				"project": "folio",
+				"kind":    "decision",
+				"key":     "auth-mode",
+				"content": "Start with static bearer tokens via pkg/mcpauth.",
+			},
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("project_update failed: err=%v res=%+v", err, res)
+	}
+	txt := extractText(res)
+	if !strings.Contains(txt, `"agent": "claude-code"`) || !strings.Contains(txt, `"created_project": true`) {
+		t.Fatalf("unexpected project_update response:\n%s", txt)
+	}
+
+	// 2. project_list
+	listRes, err := srv.handleProjectList(ctx, mcp.CallToolRequest{})
+	if err != nil || listRes.IsError {
+		t.Fatalf("project_list failed: err=%v res=%+v", err, listRes)
+	}
+	if !strings.Contains(extractText(listRes), `"slug": "folio"`) {
+		t.Fatalf("expected folio in project_list:\n%s", extractText(listRes))
+	}
+
+	// 3. project_brief
+	briefRes, err := srv.handleProjectBrief(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "project_brief",
+			Arguments: map[string]any{"project": "folio"},
+		},
+	})
+	if err != nil || briefRes.IsError {
+		t.Fatalf("project_brief failed: err=%v res=%+v", err, briefRes)
+	}
+	if !strings.Contains(extractText(briefRes), "auth-mode") {
+		t.Fatalf("expected auth-mode in brief:\n%s", extractText(briefRes))
+	}
+
+	// 4. project_recall
+	recallRes, err := srv.handleProjectRecall(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name:      "project_recall",
+			Arguments: map[string]any{"project": "folio", "query": "bearer tokens"},
+		},
+	})
+	if err != nil || recallRes.IsError {
+		t.Fatalf("project_recall failed: err=%v res=%+v", err, recallRes)
+	}
+	if !strings.Contains(extractText(recallRes), "auth-mode") {
+		t.Fatalf("expected auth-mode in recall:\n%s", extractText(recallRes))
+	}
+
+	// 5. project_forget
+	forgetRes, err := srv.handleProjectForget(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "project_forget",
+			Arguments: map[string]any{
+				"project": "folio",
+				"kind":    "decision",
+				"key":     "auth-mode",
+				"reason":  "Upgraded to OAuth 2.1",
+			},
+		},
+	})
+	if err != nil || forgetRes.IsError {
+		t.Fatalf("project_forget failed: err=%v res=%+v", err, forgetRes)
+	}
+	if !strings.Contains(extractText(forgetRes), `"action": "superseded"`) {
+		t.Fatalf("expected superseded in forget:\n%s", extractText(forgetRes))
+	}
+}
+
+func TestStreamableHTTPWithStaticBearerTokenAndNamespaceScope(t *testing.T) {
+	srv := newTestServer(t)
+
+	// Seed two projects directly.
+	_, err := srv.engine.Init(context.Background(), project.InitInput{Slug: "allowed-proj", Goal: "Visible"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = srv.engine.Init(context.Background(), project.InitInput{Slug: "secret-proj", Goal: "Hidden"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawToken := "test-codex-secret-token"
+	authCfg := mcpauth.DefaultConfig()
+	authCfg.Enabled = true
+	authCfg.Realm = "folio"
+	authCfg.Tokens.Enabled = true
+	authCfg.Tokens.Entries = []mcpauth.StaticTokenEntry{
+		{
+			Name:        "codex",
+			TokenSHA256: mcpauth.HashToken(rawToken),
+			Namespaces:  []string{"allowed-proj"},
+		},
+	}
+
+	authenticator, active, err := mcpauth.New(&authCfg)
+	if err != nil || !active {
+		t.Fatalf("mcpauth.New failed: active=%v err=%v", active, err)
+	}
+
+	remote, err := srv.NewRemoteServer(&mcpauth.RemoteConfig{
+		Transport:     "http",
+		Addr:          "127.0.0.1:0",
+		EndpointPath:  "/mcp",
+		Stateless:     true,
+		Authenticator: authenticator,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteServer failed: %v", err)
+	}
+
+	ts := httptest.NewServer(remote.Handler())
+	defer ts.Close()
+
+	// Unauthenticated request -> 401 Unauthorized.
+	payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_list","arguments":{}}}`
+	resp, err := http.Post(ts.URL+"/mcp", "application/json", bytes.NewBufferString(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without bearer token, got %d", resp.StatusCode)
+	}
+
+	// Authenticated request with codex token -> sees only allowed-proj.
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewBufferString(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+rawToken)
+
+	resp2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid bearer token, got %d", resp2.StatusCode)
+	}
+	var bodyBuf bytes.Buffer
+	_, _ = bodyBuf.ReadFrom(resp2.Body)
+	body := bodyBuf.String()
+	if !strings.Contains(body, "allowed-proj") {
+		t.Fatalf("expected allowed-proj in response, got:\n%s", body)
+	}
+	if strings.Contains(body, "secret-proj") {
+		t.Fatalf("scoped token should not see secret-proj, got:\n%s", body)
+	}
+
+	// Attempting to read secret-proj directly should be forbidden.
+	deniedPayload := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project_brief","arguments":{"project":"secret-proj"}}}`
+	req3, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewBufferString(deniedPayload))
+	req3.Header.Set("Content-Type", "application/json")
+	req3.Header.Set("Accept", "application/json, text/event-stream")
+	req3.Header.Set("Authorization", "Bearer "+rawToken)
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	var deniedBuf bytes.Buffer
+	_, _ = deniedBuf.ReadFrom(resp3.Body)
+	if !strings.Contains(deniedBuf.String(), "forbidden") {
+		t.Fatalf("expected forbidden tool error for secret-proj, got:\n%s", deniedBuf.String())
+	}
+}
+
+func TestBriefResourceAndLoadProjectPrompt(t *testing.T) {
+	srv := newTestServer(t)
+	ctx := context.Background()
+
+	_, err := srv.engine.Init(ctx, project.InitInput{
+		Slug:  "tahiti",
+		Name:  "Tahiti",
+		Goal:  "Guest runtime",
+		Agent: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	contents, err := srv.handleBriefResource(ctx, mcp.ReadResourceRequest{
+		Params: mcp.ReadResourceParams{URI: "project://tahiti/brief"},
+	})
+	if err != nil {
+		t.Fatalf("handleBriefResource failed: %v", err)
+	}
+	if len(contents) != 1 {
+		t.Fatalf("expected 1 resource content, got %d", len(contents))
+	}
+	tc, ok := contents[0].(mcp.TextResourceContents)
+	if !ok || !strings.Contains(tc.Text, "# Project: Tahiti") {
+		t.Fatalf("unexpected resource contents: %+v", contents[0])
+	}
+
+	promptRes, err := srv.handleLoadProjectPrompt(ctx, mcp.GetPromptRequest{
+		Params: mcp.GetPromptParams{
+			Name:      "load_project",
+			Arguments: map[string]string{"project": "tahiti"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("handleLoadProjectPrompt failed: %v", err)
+	}
+	if len(promptRes.Messages) != 1 {
+		t.Fatalf("expected 1 prompt message, got %d", len(promptRes.Messages))
+	}
+	msgText, ok := promptRes.Messages[0].Content.(mcp.TextContent)
+	if !ok || !strings.Contains(msgText.Text, "project_update") {
+		t.Fatalf("unexpected prompt content: %+v", promptRes.Messages[0].Content)
+	}
+}
+
+func extractText(res *mcp.CallToolResult) string {
+	if res == nil || len(res.Content) == 0 {
+		return ""
+	}
+	if tc, ok := res.Content[0].(mcp.TextContent); ok {
+		return tc.Text
+	}
+	return ""
+}

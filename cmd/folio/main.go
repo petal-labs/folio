@@ -1,0 +1,587 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+
+	"github.com/spf13/cobra"
+
+	"github.com/petal-labs/cortex/v2/pkg/mcpauth"
+	"github.com/petal-labs/folio/internal/config"
+	"github.com/petal-labs/folio/internal/mcpserver"
+	"github.com/petal-labs/folio/internal/project"
+)
+
+var (
+	version   = "dev"
+	commit    = "none"
+	buildDate = "unknown"
+)
+
+func main() {
+	if err := newRootCmd().Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
+}
+
+func newRootCmd() *cobra.Command {
+	var configPath string
+
+	root := &cobra.Command{
+		Use:     "folio",
+		Short:   "Portable cross-LLM Project memory MCP server built on Cortex",
+		Version: fmt.Sprintf("%s (%s, %s)", version, commit, buildDate),
+	}
+	root.PersistentFlags().StringVarP(&configPath, "config", "c", "", "Path to Folio config YAML (default: ~/.folio/config.yaml)")
+
+	root.AddCommand(
+		newServeCmd(&configPath),
+		newInitCmd(&configPath),
+		newListCmd(&configPath),
+		newBriefCmd(&configPath),
+		newLogCmd(&configPath),
+		newUpdateCmd(&configPath),
+		newRecallCmd(&configPath),
+		newForgetCmd(&configPath),
+		newRenameCmd(&configPath),
+		newExportCmd(&configPath),
+		newTokenHashCmd(),
+	)
+
+	return root
+}
+
+func openEngine(ctx context.Context, configPath string, disableWorkers bool) (*config.Config, *project.Engine, func(), error) {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	client, err := cfg.OpenCortex(ctx, disableWorkers)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	engine, err := project.NewEngine(client, &project.EngineOpts{
+		HasEmbeddings: cfg.HasEmbeddings(),
+	})
+	if err != nil {
+		_ = client.Close()
+		return nil, nil, nil, err
+	}
+	return cfg, engine, func() { _ = client.Close() }, nil
+}
+
+func newServeCmd(configPath *string) *cobra.Command {
+	var (
+		transport string
+		host      string
+		port      int
+		endpoint  string
+		stateless bool
+		tlsCert   string
+		tlsKey    string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Start the Folio MCP server (Streamable HTTP, stdio, or SSE)",
+		Example: `  # Start local Streamable HTTP daemon (recommended for multiple agents)
+  folio serve
+
+  # Require static Bearer token auth (FOLIO_AUTH_TOKEN)
+  FOLIO_AUTH_TOKEN=your-secret folio serve --host 0.0.0.0 --port 9820
+
+  # Start over stdio for single-client MCP configs
+  folio serve --transport stdio`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.Load(*configPath)
+			if err != nil {
+				return err
+			}
+			if cmd.Flags().Changed("transport") {
+				cfg.Server.Transport = transport
+			}
+			if cmd.Flags().Changed("host") {
+				cfg.Server.Host = host
+			}
+			if cmd.Flags().Changed("port") {
+				cfg.Server.Port = port
+			}
+			if cmd.Flags().Changed("endpoint") {
+				cfg.Server.Endpoint = endpoint
+			}
+			if cmd.Flags().Changed("stateless") {
+				cfg.Server.Stateless = stateless
+			}
+			if cmd.Flags().Changed("tls-cert") {
+				cfg.Server.TLSCert = tlsCert
+			}
+			if cmd.Flags().Changed("tls-key") {
+				cfg.Server.TLSKey = tlsKey
+			}
+			if err := cfg.Validate(); err != nil {
+				return err
+			}
+
+			t := strings.ToLower(strings.TrimSpace(cfg.Server.Transport))
+			isStdio := t == "stdio"
+
+			ctx := cmd.Context()
+			client, err := cfg.OpenCortex(ctx, isStdio)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			engine, err := project.NewEngine(client, &project.EngineOpts{
+				HasEmbeddings: cfg.HasEmbeddings(),
+			})
+			if err != nil {
+				return err
+			}
+
+			srv, err := mcpserver.New(mcpserver.Config{
+				Name:    "folio",
+				Version: version,
+			}, engine)
+			if err != nil {
+				return err
+			}
+
+			if isStdio {
+				return srv.ServeStdio()
+			}
+
+			authenticator, authActive, err := mcpauth.New(&cfg.Auth)
+			if err != nil {
+				return fmt.Errorf("configure auth: %w", err)
+			}
+
+			remoteSrv, err := srv.NewRemoteServer(&mcpauth.RemoteConfig{
+				Transport:       cfg.Server.Transport,
+				Addr:            cfg.ListenAddr(),
+				EndpointPath:    cfg.Server.Endpoint,
+				Stateless:       cfg.Server.Stateless,
+				TLSCertFile:     cfg.Server.TLSCert,
+				TLSKeyFile:      cfg.Server.TLSKey,
+				AllowedOrigins:  cfg.Server.AllowedOrigins,
+				RequestIDHeader: cfg.Server.RequestIDHeader,
+				Authenticator:   authenticator,
+			})
+			if err != nil {
+				return err
+			}
+
+			scheme := "http"
+			if cfg.Server.TLSCert != "" {
+				scheme = "https"
+			}
+			authStatus := "disabled (local only)"
+			if authActive {
+				var modes []string
+				if authenticator.StaticTokensEnabled() {
+					modes = append(modes, "static-bearer")
+				}
+				if authenticator.OAuth2Enabled() {
+					modes = append(modes, "oauth2")
+				}
+				authStatus = strings.Join(modes, "+")
+			}
+			fmt.Fprintf(os.Stderr, "Folio MCP server listening on %s://%s%s (transport=%s, auth=%s)\n",
+				scheme, cfg.ListenAddr(), remoteSrv.EndpointPath(), cfg.Server.Transport, authStatus)
+
+			sigCh := make(chan os.Signal, 1)
+			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+			defer signal.Stop(sigCh)
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- remoteSrv.Start()
+			}()
+
+			select {
+			case err := <-errCh:
+				return err
+			case <-sigCh:
+				shutCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
+				defer cancel()
+				return remoteSrv.Shutdown(shutCtx)
+			}
+		},
+	}
+
+	cmd.Flags().StringVar(&transport, "transport", "http", "MCP transport: http (Streamable HTTP), stdio, or sse")
+	cmd.Flags().StringVar(&host, "host", config.DefaultHost, "Bind host for HTTP/SSE transport")
+	cmd.Flags().IntVar(&port, "port", config.DefaultPort, "Listen port for HTTP/SSE transport")
+	cmd.Flags().StringVar(&endpoint, "endpoint", config.DefaultEndpoint, "HTTP path for Streamable HTTP transport")
+	cmd.Flags().BoolVar(&stateless, "stateless", false, "Run Streamable HTTP without server-side session state")
+	cmd.Flags().StringVar(&tlsCert, "tls-cert", "", "Path to TLS certificate file for HTTPS")
+	cmd.Flags().StringVar(&tlsKey, "tls-key", "", "Path to TLS private key file for HTTPS")
+
+	return cmd
+}
+
+func newInitCmd(configPath *string) *cobra.Command {
+	var (
+		name  string
+		goal  string
+		tags  []string
+		agent string
+	)
+	cmd := &cobra.Command{
+		Use:   "init <slug>",
+		Short: "Create and register a new project",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			meta, err := engine.Init(cmd.Context(), project.InitInput{
+				Slug:  args[0],
+				Name:  name,
+				Goal:  goal,
+				Tags:  tags,
+				Agent: agent,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Created project %q (name: %s, namespace: %s)\n", meta.Slug, meta.Name, meta.Namespace)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&name, "name", "", "Display name (defaults to slug)")
+	cmd.Flags().StringVar(&goal, "goal", "", "Project goal")
+	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Optional tags")
+	cmd.Flags().StringVar(&agent, "agent", "cli", "Attribution label")
+	return cmd
+}
+
+func newListCmd(configPath *string) *cobra.Command {
+	var (
+		status string
+		asJSON bool
+	)
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List registered projects",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			projects, err := engine.List(cmd.Context(), &project.ListOpts{Status: status})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return printJSON(projects)
+			}
+			if len(projects) == 0 {
+				fmt.Println("No projects yet. Create one with `folio init <slug>` or via `project_update`.")
+				return nil
+			}
+			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "SLUG\tNAME\tSTATUS\tUPDATED\tBY\tGOAL")
+			for _, p := range projects {
+				goal := p.Goal
+				if len(goal) > 60 {
+					goal = goal[:57] + "..."
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+					p.Slug, p.Name, p.Status, p.UpdatedAt.UTC().Format("2006-01-02 15:04Z"), p.UpdatedBy, goal)
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().StringVar(&status, "status", "active", "Status filter: active, archived, or all")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON")
+	return cmd
+}
+
+func newBriefCmd(configPath *string) *cobra.Command {
+	var (
+		recentLimit int
+		includeDone bool
+		asJSON      bool
+	)
+	cmd := &cobra.Command{
+		Use:   "brief <slug>",
+		Short: "Print a project's live brief",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			brief, err := engine.Brief(cmd.Context(), args[0], &project.BriefOpts{
+				RecentLimit:      recentLimit,
+				IncludeDoneTasks: includeDone,
+				IncludeEntities:  true,
+			})
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return printJSON(brief)
+			}
+			fmt.Print(brief.Markdown)
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&recentLimit, "recent", project.DefaultRecentLimit, "Number of recent activity entries")
+	cmd.Flags().BoolVar(&includeDone, "include-done", false, "Include completed tasks")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON")
+	return cmd
+}
+
+func newLogCmd(configPath *string) *cobra.Command {
+	var limit int
+	cmd := &cobra.Command{
+		Use:   "log <slug>",
+		Short: "Show recent cross-agent activity for a project",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			entries, summary, err := engine.Log(cmd.Context(), args[0], limit)
+			if err != nil {
+				return err
+			}
+			if summary != "" {
+				fmt.Println("Earlier summary:", summary)
+				fmt.Println("---")
+			}
+			if len(entries) == 0 {
+				fmt.Println("No activity logged yet.")
+				return nil
+			}
+			for _, e := range entries {
+				fmt.Printf("%s  [%s]  %s\n", e.Timestamp.UTC().Format("2006-01-02 15:04Z"), e.Agent, e.Content)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum entries to display")
+	return cmd
+}
+
+func newUpdateCmd(configPath *string) *cobra.Command {
+	var (
+		kind      string
+		key       string
+		rationale string
+		status    string
+		title     string
+		owner     string
+		category  string
+		agent     string
+	)
+	cmd := &cobra.Command{
+		Use:   "update <slug> <content>",
+		Short: "Record a goal, decision, task, fact, note, or handoff from the CLI",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			res, err := engine.Update(cmd.Context(), project.UpdateInput{
+				Project:   args[0],
+				Kind:      project.UpdateKind(kind),
+				Content:   args[1],
+				Key:       key,
+				Rationale: rationale,
+				Status:    status,
+				Title:     title,
+				Owner:     owner,
+				Category:  category,
+				Agent:     agent,
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(res)
+		},
+	}
+	cmd.Flags().StringVar(&kind, "kind", "note", "Update kind: goal, decision, task, fact, note, handoff")
+	cmd.Flags().StringVar(&key, "key", "", "Canonical item key")
+	cmd.Flags().StringVar(&rationale, "rationale", "", "Decision rationale")
+	cmd.Flags().StringVar(&status, "status", "", "Item status")
+	cmd.Flags().StringVar(&title, "title", "", "Display title")
+	cmd.Flags().StringVar(&owner, "owner", "", "Task owner")
+	cmd.Flags().StringVar(&category, "category", "", "Fact category")
+	cmd.Flags().StringVar(&agent, "agent", "cli", "Attribution label")
+	return cmd
+}
+
+func newRecallCmd(configPath *string) *cobra.Command {
+	var (
+		limit   int
+		sources []string
+	)
+	cmd := &cobra.Command{
+		Use:   "recall <slug> <query>",
+		Short: "Search across a project's canonical state, notes, activity, and entities",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			res, err := engine.Recall(cmd.Context(), args[0], args[1], &project.RecallOpts{
+				Limit:   limit,
+				Sources: sources,
+			})
+			if err != nil {
+				return err
+			}
+			return printJSON(res)
+		},
+	}
+	cmd.Flags().IntVar(&limit, "limit", project.DefaultRecallLimit, "Max results per category")
+	cmd.Flags().StringSliceVar(&sources, "source", nil, "Filter sources: state, notes, activity, entities")
+	return cmd
+}
+
+func newForgetCmd(configPath *string) *cobra.Command {
+	var (
+		reason     string
+		hardDelete bool
+		agent      string
+	)
+	cmd := &cobra.Command{
+		Use:   "forget <slug> <kind> <key>",
+		Short: "Delete a task/fact or supersede a decision",
+		Args:  cobra.ExactArgs(3),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			res, err := engine.Forget(cmd.Context(), project.ForgetInput{
+				Project:    args[0],
+				Kind:       project.UpdateKind(args[1]),
+				Key:        args[2],
+				Reason:     reason,
+				HardDelete: hardDelete,
+				Agent:      agent,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Printf("%s %s %q in project %q\n", res.Action, res.Kind, res.Key, res.Project)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&reason, "reason", "", "Optional reason recorded in project log")
+	cmd.Flags().BoolVar(&hardDelete, "hard-delete", false, "Permanently delete a decision instead of superseding it")
+	cmd.Flags().StringVar(&agent, "agent", "cli", "Attribution label")
+	return cmd
+}
+
+func newRenameCmd(configPath *string) *cobra.Command {
+	var (
+		newSlug string
+		newName string
+		agent   string
+	)
+	cmd := &cobra.Command{
+		Use:   "rename <slug>",
+		Short: "Rename a project's slug and/or display name in O(1) without moving Cortex data",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(newSlug) == "" && strings.TrimSpace(newName) == "" {
+				return fmt.Errorf("at least one of --slug or --name is required")
+			}
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			meta, err := engine.Rename(cmd.Context(), project.RenameInput{
+				OldSlug: args[0],
+				NewSlug: newSlug,
+				NewName: newName,
+				Agent:   agent,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Renamed project to slug=%q name=%q (underlying Cortex namespace remains %q)\n",
+				meta.Slug, meta.Name, meta.Namespace)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&newSlug, "slug", "", "New project slug")
+	cmd.Flags().StringVar(&newName, "name", "", "New display name")
+	cmd.Flags().StringVar(&agent, "agent", "cli", "Attribution label")
+	return cmd
+}
+
+func newExportCmd(configPath *string) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "export <slug>",
+		Short: "Export a full Markdown snapshot of a project to stdout",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			md, err := engine.ExportMarkdown(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			fmt.Print(md)
+			return nil
+		},
+	}
+	return cmd
+}
+
+func newTokenHashCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "token-hash <raw-token>",
+		Short: "Compute the SHA-256 hex digest for auth.tokens.entries[].token_sha256",
+		Args:  cobra.ExactArgs(1),
+		Run: func(_ *cobra.Command, args []string) {
+			fmt.Println(mcpauth.HashToken(args[0]))
+		},
+	}
+}
+
+func printJSON(v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(b))
+	return nil
+}

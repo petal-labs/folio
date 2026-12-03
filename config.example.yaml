@@ -1,0 +1,63 @@
+# Example Folio configuration (~/.folio/config.yaml)
+# Copy to ~/.folio/config.yaml and customize as needed.
+
+cortex:
+  # Optional: reuse an existing Cortex config file directly.
+  # config_file: ~/.cortex/config.yaml
+
+  # Local SQLite + FTS5 storage (zero infrastructure, default).
+  data_dir: ~/.folio/data
+
+  # Optional: PostgreSQL + pgvector for multi-machine / hosted sharing.
+  # database_url: postgres://user:pass@localhost:5432/folio
+
+  # Optional: enable vector embeddings for hybrid (vector + FTS) recall.
+  # Leave provider empty for zero-API-key FTS5 text search.
+  embedding:
+    provider: ""       # openai, voyageai, ollama
+    model: ""          # e.g., text-embedding-3-small or nomic-embed-text
+    dimensions: 0      # e.g., 1536 or 768
+
+  # Optional: enable automatic summarization of long _project_log histories.
+  summarization:
+    provider: ""       # anthropic, openai, gemini, ollama
+    model: ""          # e.g., claude-sonnet-4-6
+
+  # Optional: passive entity extraction into Cortex's knowledge graph.
+  entity_extraction:
+    enabled: false
+    provider: ""
+    model: ""
+    mode: full
+
+server:
+  transport: http      # http (Streamable HTTP, recommended), stdio, or sse
+  host: 127.0.0.1
+  port: 9820
+  endpoint: /mcp
+  stateless: false
+  shutdown_timeout: 30s
+  # allowed_origins:
+  #   - https://app.example.com
+
+auth:
+  enabled: true
+  realm: folio
+  tokens:
+    enabled: true
+    # Root token read from environment (never store raw tokens in YAML).
+    env_var: FOLIO_AUTH_TOKEN
+    # Named per-agent tokens enable automatic provenance and optional project scoping.
+    # Generate SHA-256 digests with: folio token-hash "<raw-token>"
+    entries:
+      - name: claude-code
+        token_env: FOLIO_TOKEN_CLAUDE
+      - name: codex
+        token_env: FOLIO_TOKEN_CODEX
+      - name: antigravity
+        token_env: FOLIO_TOKEN_ANTIGRAVITY
+
+  # Optional: enable MCP OAuth 2.1 Resource Server (RFC 9728 / JWKS / Introspection)
+  # when connecting remote web LLM clients.
+  oauth2:
+    enabled: false
