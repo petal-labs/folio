@@ -48,7 +48,8 @@ auth:
     # Root token read from environment (never store raw tokens in YAML).
     env_var: FOLIO_AUTH_TOKEN
     # Named per-agent tokens enable automatic provenance and optional project scoping.
-    # Generate SHA-256 digests with: folio token-hash "<raw-token>"
+    # Generate & save hashed entries with: folio token create --name claude-code --save
+    # Or hash an existing token with:      folio token hash "<raw-token>"
     entries:
       - name: claude-code
         token_env: FOLIO_TOKEN_CLAUDE

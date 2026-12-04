@@ -52,6 +52,7 @@ func newRootCmd() *cobra.Command {
 		newForgetCmd(&configPath),
 		newRenameCmd(&configPath),
 		newExportCmd(&configPath),
+		newTokenCmd(&configPath),
 		newTokenHashCmd(),
 	)
 
@@ -566,11 +567,124 @@ func newExportCmd(configPath *string) *cobra.Command {
 	return cmd
 }
 
-func newTokenHashCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "token-hash <raw-token>",
+func newTokenCmd(configPath *string) *cobra.Command {
+	tokenCmd := &cobra.Command{
+		Use:   "token",
+		Short: "Generate and hash static Bearer tokens",
+	}
+
+	var (
+		name     string
+		projects []string
+		numBytes int
+		save     bool
+		rawOnly  bool
+	)
+
+	createCmd := &cobra.Command{
+		Use:   "create",
+		Short: "Generate a cryptographically random Bearer token and its SHA-256 hash",
+		Example: `  # Generate a token and print its hash + YAML snippet
+  folio token create --name claude-code
+
+  # Generate and save the SHA-256 hash directly into ~/.folio/config.yaml (raw token is never written)
+  folio token create --name claude-code --save
+
+  # Scope a token to specific projects
+  folio token create --name codex --projects tahiti,folio --save
+
+  # Print only the raw token for shell scripting
+  export FOLIO_AUTH_TOKEN=$(folio token create --raw)`,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			raw, hash, err := config.GenerateToken(numBytes)
+			if err != nil {
+				return err
+			}
+
+			var cleanProjects []string
+			for _, p := range projects {
+				if trimmed := strings.TrimSpace(p); trimmed != "" {
+					cleanProjects = append(cleanProjects, trimmed)
+				}
+			}
+
+			label := strings.TrimSpace(name)
+			if save {
+				if label == "" {
+					return fmt.Errorf("--name is required when using --save (e.g., --name claude-code)")
+				}
+				savedPath, err := config.SaveStaticTokenEntry(*configPath, mcpauth.StaticTokenEntry{
+					Name:        label,
+					TokenSHA256: hash,
+					Namespaces:  cleanProjects,
+				})
+				if err != nil {
+					return err
+				}
+				if rawOnly {
+					fmt.Fprintf(os.Stderr, "Saved hashed token entry %q to %s\n", label, savedPath)
+					fmt.Println(raw)
+					return nil
+				}
+				fmt.Printf("Saved hashed token entry %q to %s (raw token is NOT stored on disk).\n\n", label, savedPath)
+				fmt.Printf("Token (save this now — it will not be shown again):\n  %s\n\n", raw)
+				fmt.Printf("SHA-256:\n  %s\n", hash)
+				if len(cleanProjects) > 0 {
+					fmt.Printf("\nAllowed projects:\n  %s\n", strings.Join(cleanProjects, ", "))
+				}
+				return nil
+			}
+
+			if rawOnly {
+				fmt.Println(raw)
+				return nil
+			}
+
+			if label == "" {
+				label = "my-agent"
+			}
+			fmt.Printf("Token (save this now — it will not be shown again):\n  %s\n\n", raw)
+			fmt.Printf("SHA-256:\n  %s\n\n", hash)
+			fmt.Printf("Option 1 — Single-token env var:\n  export FOLIO_AUTH_TOKEN=%q\n\n", raw)
+			fmt.Printf("Option 2 — Named entry in ~/.folio/config.yaml (or re-run with --name %s --save):\n", label)
+			fmt.Printf("  - name: %s\n", label)
+			fmt.Printf("    token_sha256: %q\n", hash)
+			if len(cleanProjects) > 0 {
+				quoted := make([]string, len(cleanProjects))
+				for i, p := range cleanProjects {
+					quoted[i] = fmt.Sprintf("%q", p)
+				}
+				fmt.Printf("    namespaces: [%s]\n", strings.Join(quoted, ", "))
+			}
+			return nil
+		},
+	}
+
+	createCmd.Flags().StringVar(&name, "name", "", "Caller/agent name (e.g., claude-code, codex, antigravity)")
+	createCmd.Flags().StringSliceVar(&projects, "projects", nil, "Optional comma-separated list of allowed project slugs")
+	createCmd.Flags().IntVar(&numBytes, "bytes", config.DefaultTokenBytes, "Random byte length before base64url encoding (min 16)")
+	createCmd.Flags().BoolVar(&save, "save", false, "Save the SHA-256 entry directly to the Folio config file (never writes the raw token)")
+	createCmd.Flags().BoolVar(&rawOnly, "raw", false, "Print only the raw token to stdout")
+
+	hashCmd := &cobra.Command{
+		Use:   "hash <raw-token>",
 		Short: "Compute the SHA-256 hex digest for auth.tokens.entries[].token_sha256",
 		Args:  cobra.ExactArgs(1),
+		Run: func(_ *cobra.Command, args []string) {
+			fmt.Println(mcpauth.HashToken(args[0]))
+		},
+	}
+
+	tokenCmd.AddCommand(createCmd, hashCmd)
+	return tokenCmd
+}
+
+func newTokenHashCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    "token-hash <raw-token>",
+		Short:  "Compute the SHA-256 hex digest for auth.tokens.entries[].token_sha256",
+		Hidden: true,
+		Args:   cobra.ExactArgs(1),
 		Run: func(_ *cobra.Command, args []string) {
 			fmt.Println(mcpauth.HashToken(args[0]))
 		},

@@ -36,14 +36,25 @@ make build
 Running a single local Streamable HTTP daemon lets multiple agents (Claude Code, Codex, Antigravity) share one local SQLite database cleanly without cross-process lock contention:
 
 ```bash
-export FOLIO_AUTH_TOKEN="replace-with-a-long-random-secret"
+export FOLIO_AUTH_TOKEN="$(./folio token create --raw)"
 ./folio serve
 # Folio MCP server listening on http://127.0.0.1:9820/mcp (transport=http, auth=static-bearer)
 ```
 
 ### Per-Agent Named Tokens (Recommended for Automatic Provenance)
 
-Give each agent its own static token in `~/.folio/config.yaml` (using `token_env` or SHA-256 hashes generated via `folio token-hash <raw-token>`). Folio automatically attributes every update to the token's `name` (`claude-code`, `codex`, `antigravity`) even when the model omits the `agent` parameter:
+Generate a dedicated token for each agent and save its SHA-256 digest directly into `~/.folio/config.yaml` (the raw token is printed once and never written to disk). Folio automatically attributes every update to the token's `name` (`claude-code`, `codex`, `antigravity`) even when the model omits the `agent` parameter:
+
+```bash
+./folio token create --name claude-code --save
+./folio token create --name codex --save
+./folio token create --name antigravity --save
+
+# Optionally scope a token to specific projects:
+./folio token create --name research-bot --projects tahiti,folio --save
+```
+
+Or configure tokens manually in `~/.folio/config.yaml` via `token_env` or `token_sha256`:
 
 ```yaml
 cortex:
@@ -69,7 +80,7 @@ auth:
         token_env: FOLIO_TOKEN_ANTIGRAVITY
       # Optional: restrict a token to specific projects:
       # - name: research-bot
-      #   token_sha256: "<output of folio token-hash>"
+      #   token_sha256: "<output of folio token hash>"
       #   namespaces: ["tahiti", "folio"]
 ```
 
@@ -156,7 +167,8 @@ folio recall tahiti "transport"
 folio forget tahiti task old-task --reason "No longer needed"
 folio rename tahiti --slug tahiti-v2 --name "Tahiti v2"
 folio export tahiti-v2 > PROJECT.md
-folio token-hash "my-raw-secret"
+folio token create --name claude-code --save
+folio token hash "my-raw-secret"
 ```
 
 ---

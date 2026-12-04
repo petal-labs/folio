@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/petal-labs/cortex/v2/pkg/mcpauth"
 )
 
 func TestDefaultConfigValid(t *testing.T) {
@@ -83,5 +85,72 @@ func TestValidateRejectsBadConfig(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("expected error to mention %q, got:\n%s", want, msg)
 		}
+	}
+}
+
+func TestGenerateTokenAndSaveStaticTokenEntry(t *testing.T) {
+	raw, hash, err := GenerateToken(32)
+	if err != nil {
+		t.Fatalf("GenerateToken failed: %v", err)
+	}
+	if !strings.HasPrefix(raw, DefaultTokenPrefix) {
+		t.Fatalf("expected prefix %q, got %q", DefaultTokenPrefix, raw)
+	}
+	if len(hash) != 64 {
+		t.Fatalf("expected 64-char sha256 hex digest, got %d (%q)", len(hash), hash)
+	}
+
+	if _, _, err := GenerateToken(8); err == nil {
+		t.Fatal("expected error for too-short token length")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	savedPath, err := SaveStaticTokenEntry(cfgPath, mcpauth.StaticTokenEntry{
+		Name:        "claude-code",
+		TokenSHA256: hash,
+		Namespaces:  []string{"tahiti", "folio"},
+	})
+	if err != nil {
+		t.Fatalf("SaveStaticTokenEntry failed: %v", err)
+	}
+	if savedPath != cfgPath {
+		t.Fatalf("expected savedPath %q, got %q", cfgPath, savedPath)
+	}
+
+	// Ensure raw plaintext token was never written to disk.
+	diskBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(diskBytes), raw) {
+		t.Fatal("raw plaintext token must never be written to config file")
+	}
+
+	// Reload and verify auth is enabled and token authenticates cleanly.
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load after SaveStaticTokenEntry failed: %v", err)
+	}
+	if !loaded.Auth.Enabled || !loaded.Auth.Tokens.Enabled {
+		t.Fatalf("expected auth and tokens enabled, got %+v", loaded.Auth)
+	}
+	auth, active, err := mcpauth.New(&loaded.Auth)
+	if err != nil || !active {
+		t.Fatalf("mcpauth.New failed: active=%v err=%v", active, err)
+	}
+	principal, err := auth.Authenticate(t.Context(), raw)
+	if err != nil {
+		t.Fatalf("Authenticate failed with generated token: %v", err)
+	}
+	if principal.Subject != "claude-code" || !principal.AllowsNamespace("tahiti") || principal.AllowsNamespace("other") {
+		t.Fatalf("unexpected principal: %+v", principal)
+	}
+
+	// Duplicate name should be rejected.
+	if _, err := SaveStaticTokenEntry(cfgPath, mcpauth.StaticTokenEntry{
+		Name:        "claude-code",
+		TokenSHA256: hash,
+	}); err == nil {
+		t.Fatal("expected error on duplicate token name")
 	}
 }
