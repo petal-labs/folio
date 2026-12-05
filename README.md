@@ -31,71 +31,72 @@ make build
 
 ---
 
-## Quick Start (Local Daemon + Static Bearer Token)
+## Quick Start
 
-Running a single local Streamable HTTP daemon lets multiple agents (Claude Code, Codex, Antigravity) share one local SQLite database cleanly without cross-process lock contention:
+Running a single local Streamable HTTP daemon lets multiple agents (Claude Code, Codex, Antigravity) share one local SQLite database cleanly without cross-process lock contention.
 
-```bash
-export FOLIO_AUTH_TOKEN="$(./folio token create --raw)"
-./folio serve
-# Folio MCP server listening on http://127.0.0.1:9820/mcp (transport=http, auth=static-bearer)
-```
-
-### Per-Agent Named Tokens (Recommended for Automatic Provenance)
-
-Generate a dedicated token for each agent and save its SHA-256 digest directly into `~/.folio/config.yaml` (the raw token is printed once and never written to disk). Folio automatically attributes every update to the token's `name` (`claude-code`, `codex`, `antigravity`) even when the model omits the `agent` parameter:
+### 1. Create a token for each agent
 
 ```bash
 ./folio token create --name claude-code --save
 ./folio token create --name codex --save
 ./folio token create --name antigravity --save
 
-# Optionally scope a token to specific projects:
+# Optionally restrict a token to specific projects:
 ./folio token create --name research-bot --projects tahiti,folio --save
 ```
 
-Or configure tokens manually in `~/.folio/config.yaml` via `token_env` or `token_sha256`:
+Each command prints a **raw token** (`folio_...`) once and writes **only its SHA-256 hash** (`token_sha256`) under that `name` in `~/.folio/config.yaml`:
 
 ```yaml
-cortex:
-  data_dir: ~/.folio/data
-
-server:
-  transport: http
-  host: 127.0.0.1
-  port: 9820
-  endpoint: /mcp
-
 auth:
   enabled: true
   tokens:
     enabled: true
-    env_var: FOLIO_AUTH_TOKEN   # optional root token
     entries:
       - name: claude-code
-        token_env: FOLIO_TOKEN_CLAUDE
+        token_sha256: "<64-char-hex-hash>"
       - name: codex
-        token_env: FOLIO_TOKEN_CODEX
+        token_sha256: "<64-char-hex-hash>"
       - name: antigravity
-        token_env: FOLIO_TOKEN_ANTIGRAVITY
-      # Optional: restrict a token to specific projects:
-      # - name: research-bot
-      #   token_sha256: "<output of folio token hash>"
-      #   namespaces: ["tahiti", "folio"]
+        token_sha256: "<64-char-hex-hash>"
 ```
+
+When a client sends `Authorization: Bearer folio_...`, Folio hashes the incoming token, matches it against `token_sha256` in `~/.folio/config.yaml`, and automatically attributes every update to that entry's `name` (`claude-code`, `codex`, `antigravity`)—even when the model omits the `agent` parameter.
+
+### 2. Start Folio
+
+No environment variables are needed on the server when using `--save`:
+
+```bash
+./folio serve
+# Folio MCP server listening on http://127.0.0.1:9820/mcp (transport=http, auth=static-bearer)
+```
+
+> **Alternative (env-var auth):** If you prefer not to store hashes in `~/.folio/config.yaml`, you can run a single shared token via `export FOLIO_AUTH_TOKEN="$(./folio token create --raw)" && ./folio serve`, or use `token_env` instead of `token_sha256` in `auth.tokens.entries` (see [config.example.yaml](./config.example.yaml)).
 
 ---
 
 ## Connecting Clients
 
+Pass each client its **raw token** (`folio_...`) printed by `folio token create` — **not** the SHA-256 hash.
+
 ### Claude Code
 
 ```bash
 claude mcp add --transport http folio http://127.0.0.1:9820/mcp \
-  --header "Authorization: Bearer ${FOLIO_TOKEN_CLAUDE}"
+  --header "Authorization: Bearer folio_YOUR_CLAUDE_CODE_TOKEN"
 ```
 
 ### OpenAI Codex CLI (`~/.codex/config.toml`)
+
+Codex reads bearer tokens from a local shell environment variable rather than inline in `config.toml`. Export the raw token generated for `codex` in your shell profile (`~/.zshrc` / `~/.bashrc`):
+
+```bash
+export FOLIO_TOKEN_CODEX="folio_YOUR_CODEX_TOKEN"
+```
+
+Then add Folio to `~/.codex/config.toml` (Folio still validates the incoming token against `token_sha256` in `~/.folio/config.yaml`):
 
 ```toml
 [mcp_servers.folio]
@@ -113,7 +114,7 @@ Add Folio to your MCP server configuration pointing at the Streamable HTTP endpo
     "folio": {
       "url": "http://127.0.0.1:9820/mcp",
       "headers": {
-        "Authorization": "Bearer YOUR_ANTIGRAVITY_TOKEN"
+        "Authorization": "Bearer folio_YOUR_ANTIGRAVITY_TOKEN"
       }
     }
   }
