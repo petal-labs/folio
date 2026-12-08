@@ -2,9 +2,11 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -138,8 +140,12 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("read config %q: %w", configPath, err)
 	}
 
-	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", configPath, err)
+	if len(bytes.TrimSpace(data)) > 0 {
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
+		if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("parse config %q: %w", configPath, err)
+		}
 	}
 
 	// Restore Folio defaults if omitted in YAML.

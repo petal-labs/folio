@@ -154,3 +154,35 @@ func TestGenerateTokenAndSaveStaticTokenEntry(t *testing.T) {
 		t.Fatal("expected error on duplicate token name")
 	}
 }
+
+func TestLoadRejectsUnknownYAMLField(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(cfgFile, []byte("cortex:\n  dataDir: /tmp/typo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := Load(cfgFile)
+	if err == nil {
+		t.Fatal("expected error for unknown YAML field dataDir, got nil")
+	}
+	if !strings.Contains(err.Error(), "dataDir") {
+		t.Fatalf("expected error to mention dataDir, got: %v", err)
+	}
+}
+
+func TestLoadEmptyYAMLFileUsesDefaults(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "empty.yaml")
+	if err := os.WriteFile(cfgFile, []byte("# comment only\n\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(cfgFile)
+	if err != nil {
+		t.Fatalf("Load on empty/comment-only YAML failed: %v", err)
+	}
+	if cfg.ListenAddr() != "127.0.0.1:9820" {
+		t.Fatalf("expected default listen addr, got %q", cfg.ListenAddr())
+	}
+}
