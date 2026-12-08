@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -297,4 +299,129 @@ func extractText(res *mcp.CallToolResult) string {
 		return tc.Text
 	}
 	return ""
+}
+
+func TestHTTPProbesAndAuthenticatorHotReload(t *testing.T) {
+	srv := newTestServer(t)
+
+	tok1 := "folio_initial_token_1"
+	tok2 := "folio_reloaded_token_2"
+
+	makeAuth := func(name, raw string) *mcpauth.CompositeAuthenticator {
+		t.Helper()
+		cfg := mcpauth.DefaultConfig()
+		cfg.Enabled = true
+		cfg.Realm = "folio"
+		cfg.Tokens.Enabled = true
+		cfg.Tokens.Entries = []mcpauth.StaticTokenEntry{
+			{Name: name, TokenSHA256: mcpauth.HashToken(raw)},
+		}
+		a, active, err := mcpauth.New(&cfg)
+		if err != nil || !active {
+			t.Fatalf("mcpauth.New failed: active=%v err=%v", active, err)
+		}
+		return a
+	}
+
+	httpSrv, err := srv.NewHTTPServer(&mcpauth.RemoteConfig{
+		Transport:     "http",
+		Addr:          "127.0.0.1:0",
+		EndpointPath:  "/mcp",
+		Stateless:     true,
+		Authenticator: makeAuth("agent-1", tok1),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPServer failed: %v", err)
+	}
+
+	ts := httptest.NewServer(httpSrv.Handler())
+	defer ts.Close()
+
+	// /health and /ready succeed without auth even when /mcp requires bearer tokens.
+	for _, path := range []string{"/health", "/ready"} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d", path, resp.StatusCode)
+		}
+	}
+
+	// POST /health -> 405 Method Not Allowed.
+	badMethod, err := http.Post(ts.URL+"/health", "text/plain", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badMethod.Body.Close()
+	if badMethod.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /health expected 405, got %d", badMethod.StatusCode)
+	}
+
+	callMCP := func(token string) int {
+		t.Helper()
+		payload := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewBufferString(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Before reload: tok1 works, tok2 is rejected.
+	if code := callMCP(tok1); code != http.StatusOK {
+		t.Fatalf("expected tok1=200 before reload, got %d", code)
+	}
+	if code := callMCP(tok2); code != http.StatusUnauthorized {
+		t.Fatalf("expected tok2=401 before reload, got %d", code)
+	}
+
+	// Hot-reload authenticator with tok2 (revoking tok1).
+	httpSrv.ReloadAuthenticator(makeAuth("agent-2", tok2))
+
+	if code := callMCP(tok2); code != http.StatusOK {
+		t.Fatalf("expected tok2=200 after reload, got %d", code)
+	}
+	if code := callMCP(tok1); code != http.StatusUnauthorized {
+		t.Fatalf("expected tok1=401 after reload, got %d", code)
+	}
+}
+
+func TestToolErrorLogsInternalDetailsServerSide(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	client, err := cortex.Open(context.Background(), cortex.WithSQLite(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	eng, err := project.NewEngine(client, &project.EngineOpts{Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Config{Name: "folio-test", Version: "0.1.0", Logger: logger}, eng)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := srv.toolError("project_update", errors.New("sqlite disk I/O error: /secret/path"))
+	if !res.IsError {
+		t.Fatal("expected IsError=true")
+	}
+	if got := extractText(res); got != "internal server error" {
+		t.Fatalf("expected sanitized client message, got %q", got)
+	}
+	if !strings.Contains(logBuf.String(), "sqlite disk I/O error") {
+		t.Fatalf("expected internal error logged server-side, got:\n%s", logBuf.String())
+	}
 }

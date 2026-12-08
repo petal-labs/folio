@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -18,7 +19,9 @@ import (
 type Engine struct {
 	client        *cortex.Client
 	hasEmbeddings bool
+	logger        *slog.Logger
 
+	registryMu       sync.Mutex
 	mu               sync.RWMutex
 	notesCollections map[string]string // namespace -> collectionID
 }
@@ -26,6 +29,7 @@ type Engine struct {
 // EngineOpts configures a Project Engine.
 type EngineOpts struct {
 	HasEmbeddings bool
+	Logger        *slog.Logger
 }
 
 // NewEngine creates a new Project Engine backed by a Cortex SDK client.
@@ -33,15 +37,29 @@ func NewEngine(client *cortex.Client, opts *EngineOpts) (*Engine, error) {
 	if client == nil {
 		return nil, fmt.Errorf("%w: cortex client is required", ErrInvalidInput)
 	}
-	var hasEmb bool
+	var (
+		hasEmb bool
+		logger *slog.Logger
+	)
 	if opts != nil {
 		hasEmb = opts.HasEmbeddings
+		logger = opts.Logger
+	}
+	if logger == nil {
+		logger = slog.Default()
 	}
 	return &Engine{
 		client:           client,
 		hasEmbeddings:    hasEmb,
+		logger:           logger,
 		notesCollections: make(map[string]string),
 	}, nil
+}
+
+// Ready checks whether the underlying Cortex storage backend is reachable.
+func (e *Engine) Ready(ctx context.Context) error {
+	_, err := e.client.Context().List(ctx, RegistryNamespace, &cortex.ContextListOpts{Limit: 1})
+	return err
 }
 
 // Init explicitly registers a new project. Returns ErrAlreadyExists if the slug is taken.
@@ -51,11 +69,14 @@ func (e *Engine) Init(ctx context.Context, in InitInput) (*ProjectMeta, error) {
 		return nil, err
 	}
 
+	e.registryMu.Lock()
 	existing, err := e.getRegistryEntry(ctx, slug)
 	if err != nil && !errors.Is(err, ErrNotFound) {
+		e.registryMu.Unlock()
 		return nil, err
 	}
 	if existing != nil {
+		e.registryMu.Unlock()
 		return nil, fmt.Errorf("%w: project %q already exists", ErrAlreadyExists, slug)
 	}
 
@@ -79,14 +100,16 @@ func (e *Engine) Init(ctx context.Context, in InitInput) (*ProjectMeta, error) {
 	}
 
 	if err := e.saveProjectMeta(ctx, meta, agent); err != nil {
+		e.registryMu.Unlock()
 		return nil, err
 	}
+	e.registryMu.Unlock()
 
 	logMsg := fmt.Sprintf("Project initialized (%s)", meta.Name)
 	if meta.Goal != "" {
 		logMsg = fmt.Sprintf("Project initialized (%s): %s", meta.Name, truncateInline(meta.Goal, 160))
 	}
-	_ = e.appendLog(ctx, meta.Namespace, agent, string(KindGoal), "init", logMsg)
+	e.bestEffortLog(ctx, meta.Namespace, agent, string(KindGoal), "init", logMsg)
 
 	return &meta, nil
 }
@@ -155,11 +178,6 @@ func (e *Engine) Rename(ctx context.Context, in RenameInput) (*ProjectMeta, erro
 		return nil, err
 	}
 
-	meta, err := e.getRegistryEntry(ctx, oldSlug)
-	if err != nil {
-		return nil, err
-	}
-
 	newSlug := oldSlug
 	if strings.TrimSpace(in.NewSlug) != "" {
 		newSlug, err = NormalizeSlug(in.NewSlug)
@@ -168,14 +186,24 @@ func (e *Engine) Rename(ctx context.Context, in RenameInput) (*ProjectMeta, erro
 		}
 	}
 
+	e.registryMu.Lock()
+	meta, err := e.getRegistryEntry(ctx, oldSlug)
+	if err != nil {
+		e.registryMu.Unlock()
+		return nil, err
+	}
+
 	if newSlug != oldSlug {
 		if collision, err := e.getRegistryEntry(ctx, newSlug); err == nil && collision != nil {
+			e.registryMu.Unlock()
 			return nil, fmt.Errorf("%w: target slug %q is already in use", ErrAlreadyExists, newSlug)
 		} else if err != nil && !errors.Is(err, ErrNotFound) {
+			e.registryMu.Unlock()
 			return nil, err
 		}
 	}
 
+	prevMeta := *meta
 	newName := meta.Name
 	if strings.TrimSpace(in.NewName) != "" {
 		newName = strings.TrimSpace(in.NewName)
@@ -190,16 +218,24 @@ func (e *Engine) Rename(ctx context.Context, in RenameInput) (*ProjectMeta, erro
 	meta.UpdatedBy = agent
 
 	if err := e.saveProjectMeta(ctx, *meta, agent); err != nil {
+		e.registryMu.Unlock()
 		return nil, err
 	}
 
 	if newSlug != oldSlug {
 		if err := e.client.Context().Delete(ctx, RegistryNamespace, RegistryKeyPrefix+oldSlug, nil); err != nil && !errors.Is(err, cortex.ErrNotFound) {
+			// Best-effort rollback so we don't leave duplicate registry pointers.
+			if rbErr := e.client.Context().Delete(ctx, RegistryNamespace, RegistryKeyPrefix+newSlug, nil); rbErr != nil {
+				e.logger.Warn("failed to roll back new registry key after rename delete error", "slug", newSlug, "err", rbErr)
+			}
+			_ = e.saveProjectMeta(ctx, prevMeta, agent)
+			e.registryMu.Unlock()
 			return nil, fmt.Errorf("remove old registry key: %w", err)
 		}
 	}
+	e.registryMu.Unlock()
 
-	_ = e.appendLog(ctx, meta.Namespace, agent, "rename", newSlug,
+	e.bestEffortLog(ctx, meta.Namespace, agent, "rename", newSlug,
 		fmt.Sprintf("Project renamed: slug %q -> %q, name %q", oldSlug, newSlug, newName))
 
 	return meta, nil
@@ -239,36 +275,9 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		}
 	}
 
-	// Resolve or auto-create project.
-	meta, err := e.getRegistryEntry(ctx, slug)
-	createdProject := false
-	if errors.Is(err, ErrNotFound) {
-		displayName := strings.TrimSpace(in.Title)
-		if displayName == "" || kind != KindGoal {
-			displayName = slug
-		}
-		initialStatus := StatusActive
-		if goalStatus != "" {
-			initialStatus = goalStatus
-		}
-		meta = &ProjectMeta{
-			Slug:      slug,
-			Name:      displayName,
-			Namespace: slug,
-			Status:    initialStatus,
-			Tags:      cleanTags(in.Tags),
-			CreatedAt: now,
-			UpdatedAt: now,
-			UpdatedBy: agent,
-		}
-		if kind == KindGoal {
-			meta.Goal = content
-		}
-		if err := e.saveProjectMeta(ctx, *meta, agent); err != nil {
-			return nil, err
-		}
-		createdProject = true
-	} else if err != nil {
+	// Resolve or auto-create project safely under registryMu.
+	meta, createdProject, err := e.resolveOrCreateProject(ctx, slug, kind, content, goalStatus, in, agent, now)
+	if err != nil {
 		return nil, err
 	}
 
@@ -313,7 +322,7 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 			res.Version = setRes.Version
 			res.PreviousVersion = setRes.PreviousVersion
 		}
-		_ = e.appendLog(ctx, ns, agent, string(KindGoal), meta.Slug,
+		e.bestEffortLog(ctx, ns, agent, string(KindGoal), meta.Slug,
 			fmt.Sprintf("Goal updated: %s", truncateInline(content, 180)))
 
 	case KindDecision:
@@ -346,8 +355,8 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		res.Key = key
 		res.Version = setRes.Version
 		res.PreviousVersion = setRes.PreviousVersion
-		_ = e.touchProject(ctx, meta, agent, now)
-		_ = e.appendLog(ctx, ns, agent, string(KindDecision), key,
+		e.bestEffortTouch(ctx, meta, agent, now)
+		e.bestEffortLog(ctx, ns, agent, string(KindDecision), key,
 			fmt.Sprintf("Decision [%s] (%s): %s", key, status, truncateInline(content, 180)))
 
 	case KindTask:
@@ -388,8 +397,8 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		res.Key = key
 		res.Version = setRes.Version
 		res.PreviousVersion = setRes.PreviousVersion
-		_ = e.touchProject(ctx, meta, agent, now)
-		_ = e.appendLog(ctx, ns, agent, string(KindTask), key,
+		e.bestEffortTouch(ctx, meta, agent, now)
+		e.bestEffortLog(ctx, ns, agent, string(KindTask), key,
 			fmt.Sprintf("Task [%s] (%s): %s", key, status, truncateInline(title, 180)))
 
 	case KindFact:
@@ -412,8 +421,8 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		res.Key = key
 		res.Version = setRes.Version
 		res.PreviousVersion = setRes.PreviousVersion
-		_ = e.touchProject(ctx, meta, agent, now)
-		_ = e.appendLog(ctx, ns, agent, string(KindFact), key,
+		e.bestEffortTouch(ctx, meta, agent, now)
+		e.bestEffortLog(ctx, ns, agent, string(KindFact), key,
 			fmt.Sprintf("Fact [%s]: %s", key, truncateInline(content, 180)))
 
 	case KindNote:
@@ -448,19 +457,25 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		}
 		// Maintain a lightweight index entry so zero-embedding recall can still
 		// search notes via Knowledge.GetDocument without writing fake vectors.
-		_, _ = e.client.Context().Set(ctx, ns, NotePrefix+ingestRes.DocumentID, noteIndexEntry{
+		if _, err := e.client.Context().Set(ctx, ns, NotePrefix+ingestRes.DocumentID, noteIndexEntry{
 			DocumentID: ingestRes.DocumentID,
 			Key:        key,
 			Title:      title,
 			Source:     "agent:" + agent,
 			Agent:      agent,
 			UpdatedAt:  now,
-		}, &cortex.ContextSetOpts{UpdatedBy: agent})
+		}, &cortex.ContextSetOpts{UpdatedBy: agent}); err != nil {
+			if delErr := e.client.Knowledge().DeleteDocument(ctx, ns, ingestRes.DocumentID); delErr != nil {
+				e.logger.Warn("failed to clean up orphaned note document after index write error",
+					"project", meta.Slug, "document_id", ingestRes.DocumentID, "err", delErr)
+			}
+			return nil, fmt.Errorf("index note metadata: %w", err)
+		}
 
 		res.Key = key
 		res.DocumentID = ingestRes.DocumentID
-		_ = e.touchProject(ctx, meta, agent, now)
-		_ = e.appendLog(ctx, ns, agent, string(KindNote), key,
+		e.bestEffortTouch(ctx, meta, agent, now)
+		e.bestEffortLog(ctx, ns, agent, string(KindNote), key,
 			fmt.Sprintf("Note saved: %q (doc:%s)", title, ingestRes.DocumentID))
 
 	case KindHandoff:
@@ -469,10 +484,65 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 			return nil, err
 		}
 		res.Key = key
-		_ = e.touchProject(ctx, meta, agent, now)
+		e.bestEffortTouch(ctx, meta, agent, now)
 	}
 
 	return res, nil
+}
+
+func (e *Engine) resolveOrCreateProject(
+	ctx context.Context,
+	slug string,
+	kind UpdateKind,
+	content string,
+	goalStatus ProjectStatus,
+	in UpdateInput,
+	agent string,
+	now time.Time,
+) (*ProjectMeta, bool, error) {
+	meta, err := e.getRegistryEntry(ctx, slug)
+	if err == nil {
+		return meta, false, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return nil, false, err
+	}
+
+	e.registryMu.Lock()
+	defer e.registryMu.Unlock()
+
+	// Double-check after acquiring lock so concurrent auto-creates only create once.
+	if meta, err := e.getRegistryEntry(ctx, slug); err == nil {
+		return meta, false, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, false, err
+	}
+
+	displayName := strings.TrimSpace(in.Title)
+	if displayName == "" || kind != KindGoal {
+		displayName = slug
+	}
+	initialStatus := StatusActive
+	if goalStatus != "" {
+		initialStatus = goalStatus
+	}
+	meta = &ProjectMeta{
+		Slug:      slug,
+		Name:      displayName,
+		Namespace: slug,
+		Status:    initialStatus,
+		Tags:      cleanTags(in.Tags),
+		CreatedAt: now,
+		UpdatedAt: now,
+		UpdatedBy: agent,
+	}
+	if kind == KindGoal {
+		meta.Goal = content
+	}
+	if err := e.saveProjectMeta(ctx, *meta, agent); err != nil {
+		return nil, false, err
+	}
+	return meta, true, nil
 }
 
 // Forget removes a stale task/fact or marks a decision as superseded (unless HardDelete is true).
@@ -537,12 +607,12 @@ func (e *Engine) Forget(ctx context.Context, in ForgetInput) (*ForgetResult, err
 		}
 	}
 
-	_ = e.touchProject(ctx, meta, agent, now)
+	e.bestEffortTouch(ctx, meta, agent, now)
 	logMsg := fmt.Sprintf("%s [%s] %s", capitalizeFirst(string(kind)), key, action)
 	if r := strings.TrimSpace(in.Reason); r != "" {
 		logMsg += ": " + truncateInline(r, 160)
 	}
-	_ = e.appendLog(ctx, ns, agent, "forget", key, logMsg)
+	e.bestEffortLog(ctx, ns, agent, "forget", key, logMsg)
 
 	return &ForgetResult{
 		Project: meta.Slug,
@@ -606,6 +676,20 @@ func (e *Engine) touchProject(ctx context.Context, meta *ProjectMeta, agent stri
 	return e.saveProjectMeta(ctx, *meta, agent)
 }
 
+func (e *Engine) bestEffortTouch(ctx context.Context, meta *ProjectMeta, agent string, now time.Time) {
+	if err := e.touchProject(ctx, meta, agent, now); err != nil {
+		e.logger.Warn("failed to update project last-modified metadata",
+			"project", meta.Slug, "agent", agent, "err", err)
+	}
+}
+
+func (e *Engine) bestEffortLog(ctx context.Context, ns, agent, kind, key, content string) {
+	if err := e.appendLog(ctx, ns, agent, kind, key, content); err != nil {
+		e.logger.Warn("failed to append project activity log entry",
+			"namespace", ns, "kind", kind, "key", key, "agent", agent, "err", err)
+	}
+}
+
 func (e *Engine) setContextWithConflict(ctx context.Context, ns, key string, val any, agent string, expectedVersion *int64) (*cortex.ContextSetResult, error) {
 	res, err := e.client.Context().Set(ctx, ns, key, val, &cortex.ContextSetOpts{
 		ExpectedVersion: expectedVersion,
@@ -630,6 +714,10 @@ func (e *Engine) setContextWithConflict(ctx context.Context, ns, key string, val
 	return res, nil
 }
 
+func logThreadID(ns string) string {
+	return LogThreadID + ":" + ns
+}
+
 func (e *Engine) appendLog(ctx context.Context, ns, agent, kind, key, content string) error {
 	meta := map[string]string{
 		"agent": agent,
@@ -638,7 +726,7 @@ func (e *Engine) appendLog(ctx context.Context, ns, agent, kind, key, content st
 	if key != "" {
 		meta["key"] = key
 	}
-	_, err := e.client.Conversation().Append(ctx, ns, LogThreadID, "assistant", content, &cortex.AppendOpts{
+	_, err := e.client.Conversation().Append(ctx, ns, logThreadID(ns), "assistant", content, &cortex.AppendOpts{
 		Metadata:      meta,
 		SkipEmbedding: !e.hasEmbeddings,
 	})
@@ -646,16 +734,28 @@ func (e *Engine) appendLog(ctx context.Context, ns, agent, kind, key, content st
 }
 
 func (e *Engine) readActivityLog(ctx context.Context, ns string, limit int) ([]ActivityEntry, string, error) {
-	hist, err := e.client.Conversation().History(ctx, ns, LogThreadID, &cortex.HistoryOpts{
+	hist, err := e.client.Conversation().History(ctx, ns, logThreadID(ns), &cortex.HistoryOpts{
 		LastN:             limit,
 		IncludeSummary:    true,
 		SkipAutoSummarize: true,
 	})
 	if err != nil {
 		if errors.Is(err, cortex.ErrNotFound) {
-			return []ActivityEntry{}, "", nil
+			// Fall back to legacy shared thread ID for projects created before namespaced log IDs.
+			hist, err = e.client.Conversation().History(ctx, ns, LogThreadID, &cortex.HistoryOpts{
+				LastN:             limit,
+				IncludeSummary:    true,
+				SkipAutoSummarize: true,
+			})
+			if err != nil {
+				if errors.Is(err, cortex.ErrNotFound) {
+					return []ActivityEntry{}, "", nil
+				}
+				return nil, "", err
+			}
+		} else {
+			return nil, "", err
 		}
-		return nil, "", err
 	}
 
 	entries := make([]ActivityEntry, 0, len(hist.Messages))

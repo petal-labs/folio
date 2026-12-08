@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -133,6 +134,10 @@ func newServeCmd(configPath *string) *cobra.Command {
 			t := strings.ToLower(strings.TrimSpace(cfg.Server.Transport))
 			isStdio := t == "stdio"
 
+			logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+				Level: slog.LevelInfo,
+			}))
+
 			ctx := cmd.Context()
 			client, err := cfg.OpenCortex(ctx, isStdio)
 			if err != nil {
@@ -142,6 +147,7 @@ func newServeCmd(configPath *string) *cobra.Command {
 
 			engine, err := project.NewEngine(client, &project.EngineOpts{
 				HasEmbeddings: cfg.HasEmbeddings(),
+				Logger:        logger,
 			})
 			if err != nil {
 				return err
@@ -150,6 +156,7 @@ func newServeCmd(configPath *string) *cobra.Command {
 			srv, err := mcpserver.New(mcpserver.Config{
 				Name:    "folio",
 				Version: version,
+				Logger:  logger,
 			}, engine)
 			if err != nil {
 				return err
@@ -164,7 +171,7 @@ func newServeCmd(configPath *string) *cobra.Command {
 				return fmt.Errorf("configure auth: %w", err)
 			}
 
-			remoteSrv, err := srv.NewRemoteServer(&mcpauth.RemoteConfig{
+			httpSrv, err := srv.NewHTTPServer(&mcpauth.RemoteConfig{
 				Transport:       cfg.Server.Transport,
 				Addr:            cfg.ListenAddr(),
 				EndpointPath:    cfg.Server.Endpoint,
@@ -183,36 +190,50 @@ func newServeCmd(configPath *string) *cobra.Command {
 			if cfg.Server.TLSCert != "" {
 				scheme = "https"
 			}
-			authStatus := "disabled (local only)"
-			if authActive {
-				var modes []string
-				if authenticator.StaticTokensEnabled() {
-					modes = append(modes, "static-bearer")
-				}
-				if authenticator.OAuth2Enabled() {
-					modes = append(modes, "oauth2")
-				}
-				authStatus = strings.Join(modes, "+")
-			}
-			fmt.Fprintf(os.Stderr, "Folio MCP server listening on %s://%s%s (transport=%s, auth=%s)\n",
-				scheme, cfg.ListenAddr(), remoteSrv.EndpointPath(), cfg.Server.Transport, authStatus)
+			logger.Info("folio MCP server listening",
+				"url", fmt.Sprintf("%s://%s%s", scheme, cfg.ListenAddr(), httpSrv.EndpointPath()),
+				"health", fmt.Sprintf("%s://%s/health", scheme, cfg.ListenAddr()),
+				"ready", fmt.Sprintf("%s://%s/ready", scheme, cfg.ListenAddr()),
+				"transport", cfg.Server.Transport,
+				"auth", describeAuth(authenticator, authActive),
+			)
 
-			sigCh := make(chan os.Signal, 1)
-			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+			sigCh := make(chan os.Signal, 2)
+			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 			defer signal.Stop(sigCh)
 
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- remoteSrv.Start()
+				errCh <- httpSrv.Start()
 			}()
 
-			select {
-			case err := <-errCh:
-				return err
-			case <-sigCh:
-				shutCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
-				defer cancel()
-				return remoteSrv.Shutdown(shutCtx)
+			for {
+				select {
+				case err := <-errCh:
+					return err
+				case sig := <-sigCh:
+					if sig == syscall.SIGHUP {
+						reloaded, loadErr := config.Load(*configPath)
+						if loadErr != nil {
+							logger.Error("SIGHUP config reload failed; keeping previous auth config", "err", loadErr)
+							continue
+						}
+						newAuth, newActive, authErr := mcpauth.New(&reloaded.Auth)
+						if authErr != nil {
+							logger.Error("SIGHUP auth reload failed; keeping previous auth config", "err", authErr)
+							continue
+						}
+						httpSrv.ReloadAuthenticator(newAuth)
+						logger.Info("reloaded auth configuration on SIGHUP",
+							"auth", describeAuth(newAuth, newActive),
+							"static_entries", len(reloaded.Auth.Tokens.Entries),
+						)
+						continue
+					}
+					shutCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
+					defer cancel()
+					return httpSrv.Shutdown(shutCtx)
+				}
 			}
 		},
 	}
@@ -632,6 +653,7 @@ func newTokenCmd(configPath *string) *cobra.Command {
 				if len(cleanProjects) > 0 {
 					fmt.Printf("\nAllowed projects:\n  %s\n", strings.Join(cleanProjects, ", "))
 				}
+				fmt.Printf("\nNote: If `folio serve` is already running, send SIGHUP to reload tokens (e.g., `kill -HUP $(pgrep folio)`) or restart `folio serve`.\n")
 				return nil
 			}
 
@@ -698,4 +720,21 @@ func printJSON(v any) error {
 	}
 	fmt.Println(string(b))
 	return nil
+}
+
+func describeAuth(authenticator *mcpauth.CompositeAuthenticator, active bool) string {
+	if !active || authenticator == nil {
+		return "disabled (local only)"
+	}
+	var modes []string
+	if authenticator.StaticTokensEnabled() {
+		modes = append(modes, "static-bearer")
+	}
+	if authenticator.OAuth2Enabled() {
+		modes = append(modes, "oauth2")
+	}
+	if len(modes) == 0 {
+		return "enabled"
+	}
+	return strings.Join(modes, "+")
 }

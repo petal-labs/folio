@@ -3,7 +3,10 @@ package project
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/petal-labs/cortex/v2/pkg/cortex"
@@ -310,5 +313,135 @@ func TestForgetSupersedesDecisionAndDeletesTask(t *testing.T) {
 	}
 	if len(recall.CanonicalState) != 1 || recall.CanonicalState[0].Status != string(DecisionSuperseded) {
 		t.Fatalf("expected superseded decision in recall, got %+v", recall.CanonicalState)
+	}
+}
+
+func TestReadyProbe(t *testing.T) {
+	eng := newTestEngine(t)
+	if err := eng.Ready(context.Background()); err != nil {
+		t.Fatalf("expected Ready to succeed, got %v", err)
+	}
+}
+
+func TestConcurrentAutoCreateOnlyCreatesOnce(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	const workers = 10
+	var (
+		wg           sync.WaitGroup
+		createdCount atomic.Int32
+		errCh        = make(chan error, workers)
+	)
+
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := eng.Update(ctx, UpdateInput{
+				Project: "race-proj",
+				Kind:    KindFact,
+				Key:     fmt.Sprintf("fact-%d", idx),
+				Content: fmt.Sprintf("value %d", idx),
+				Agent:   fmt.Sprintf("agent-%d", idx),
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if res.CreatedProject {
+				createdCount.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent Update failed: %v", err)
+	}
+	if got := createdCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 goroutine to auto-create project, got %d", got)
+	}
+
+	listed, err := eng.List(ctx, &ListOpts{Status: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].Slug != "race-proj" {
+		t.Fatalf("expected single race-proj in registry, got %+v", listed)
+	}
+}
+
+func TestConcurrentRenameSerializesCleanly(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	if _, err := eng.Init(ctx, InitInput{Slug: "orig", Goal: "Test", Agent: "cli"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		wg      sync.WaitGroup
+		winners atomic.Int32
+	)
+	targets := []string{"target-a", "target-b"}
+	for _, target := range targets {
+		wg.Add(1)
+		go func(dst string) {
+			defer wg.Done()
+			if _, err := eng.Rename(ctx, RenameInput{
+				OldSlug: "orig",
+				NewSlug: dst,
+				Agent:   "cli",
+			}); err == nil {
+				winners.Add(1)
+			}
+		}(target)
+	}
+	wg.Wait()
+
+	if winners.Load() != 1 {
+		t.Fatalf("expected exactly 1 rename winner, got %d", winners.Load())
+	}
+
+	listed, err := eng.List(ctx, &ListOpts{Status: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 {
+		t.Fatalf("expected exactly 1 registry entry after concurrent rename, got %+v", listed)
+	}
+}
+
+func TestMultiProjectActivityLogsDoNotCollide(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	for _, slug := range []string{"proj-one", "proj-two"} {
+		if _, err := eng.Init(ctx, InitInput{Slug: slug, Goal: "Goal for " + slug, Agent: "cli"}); err != nil {
+			t.Fatalf("Init(%s) failed: %v", slug, err)
+		}
+		if _, err := eng.Update(ctx, UpdateInput{
+			Project: slug,
+			Kind:    KindHandoff,
+			Content: "Handoff for " + slug,
+			Agent:   "claude-code",
+		}); err != nil {
+			t.Fatalf("Update(handoff %s) failed: %v", slug, err)
+		}
+	}
+
+	for _, slug := range []string{"proj-one", "proj-two"} {
+		entries, _, err := eng.Log(ctx, slug, 10)
+		if err != nil {
+			t.Fatalf("Log(%s) failed: %v", slug, err)
+		}
+		if len(entries) != 2 {
+			t.Fatalf("Log(%s) expected 2 entries, got %d: %+v", slug, len(entries), entries)
+		}
+		if !strings.Contains(entries[1].Content, slug) {
+			t.Fatalf("Log(%s) had cross-contaminated content: %+v", slug, entries)
+		}
 	}
 }

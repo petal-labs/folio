@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/url"
 	"strings"
@@ -22,6 +23,7 @@ import (
 type Config struct {
 	Name    string
 	Version string
+	Logger  *slog.Logger
 }
 
 // Server wraps an mcp-go MCPServer with Folio's 5 Project tools,
@@ -29,6 +31,7 @@ type Config struct {
 type Server struct {
 	mcp    *server.MCPServer
 	engine *project.Engine
+	logger *slog.Logger
 }
 
 // New creates a Folio MCP server exposing exactly 5 tools:
@@ -45,9 +48,14 @@ func New(cfg Config, engine *project.Engine) (*Server, error) {
 	if version == "" {
 		version = "dev"
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 
 	s := &Server{
 		engine: engine,
+		logger: logger,
 		mcp: server.NewMCPServer(
 			name,
 			version,
@@ -245,7 +253,7 @@ func (s *Server) handleProjectList(ctx context.Context, req mcp.CallToolRequest)
 
 	projects, err := s.engine.List(ctx, &project.ListOpts{Status: status})
 	if err != nil {
-		return toolError(err), nil
+		return s.toolError("project_list", err), nil
 	}
 
 	// Enforce caller-scoped namespace restrictions if present on Principal.
@@ -294,7 +302,7 @@ func (s *Server) handleProjectBrief(ctx context.Context, req mcp.CallToolRequest
 		IncludeEntities:  includeEntities,
 	})
 	if err != nil {
-		return toolError(err), nil
+		return s.toolError("project_brief", err), nil
 	}
 
 	return jsonToolResult(brief)
@@ -379,7 +387,7 @@ func (s *Server) handleProjectUpdate(ctx context.Context, req mcp.CallToolReques
 			})
 			return mcp.NewToolResultError(string(b)), nil
 		}
-		return toolError(err), nil
+		return s.toolError("project_update", err), nil
 	}
 
 	return jsonToolResult(res)
@@ -414,7 +422,7 @@ func (s *Server) handleProjectRecall(ctx context.Context, req mcp.CallToolReques
 		Sources: sources,
 	})
 	if err != nil {
-		return toolError(err), nil
+		return s.toolError("project_recall", err), nil
 	}
 
 	return jsonToolResult(res)
@@ -461,7 +469,7 @@ func (s *Server) handleProjectForget(ctx context.Context, req mcp.CallToolReques
 		Agent:      resolveAgent(ctx, explicitAgent),
 	})
 	if err != nil {
-		return toolError(err), nil
+		return s.toolError("project_forget", err), nil
 	}
 
 	return jsonToolResult(res)
@@ -599,7 +607,7 @@ func jsonToolResult(v any) (*mcp.CallToolResult, error) {
 	return mcp.NewToolResultText(string(b)), nil
 }
 
-func toolError(err error) *mcp.CallToolResult {
+func (s *Server) toolError(tool string, err error) *mcp.CallToolResult {
 	switch {
 	case errors.Is(err, project.ErrNotFound),
 		errors.Is(err, project.ErrAlreadyExists),
@@ -607,6 +615,7 @@ func toolError(err error) *mcp.CallToolResult {
 		errors.Is(err, project.ErrVersionConflict):
 		return mcp.NewToolResultError(err.Error())
 	default:
+		s.logger.Error("mcp tool internal error", "tool", tool, "err", err)
 		return mcp.NewToolResultError("internal server error")
 	}
 }
