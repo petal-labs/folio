@@ -161,7 +161,7 @@ func (h *HTTPServer) ReloadAuthenticator(authenticator *mcpauth.CompositeAuthent
 		mux.Handle("/message", authWrap(h.sseSrv.MessageHandler()))
 	}
 
-	var wrapped http.Handler = mcpauth.OriginCORSMiddleware(h.cfg.Addr, h.cfg.AllowedOrigins)(mux)
+	wrapped := mcpauth.OriginCORSMiddleware(h.cfg.Addr, h.cfg.AllowedOrigins)(mux)
 	if hdr := strings.TrimSpace(h.cfg.RequestIDHeader); hdr != "" {
 		wrapped = mcpauth.RequestIDMiddleware(hdr)(wrapped)
 	}

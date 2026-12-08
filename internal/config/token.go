@@ -91,19 +91,81 @@ func SaveStaticTokenEntry(configPath string, entry mcpauth.StaticTokenEntry) (st
 		return "", err
 	}
 
+	if err := writeConfigAtomic(targetPath, cfg); err != nil {
+		return "", err
+	}
+
+	return targetPath, nil
+}
+
+// ListStaticTokenEntries returns the resolved config path and configured static token entries.
+func ListStaticTokenEntries(configPath string) (string, []mcpauth.StaticTokenEntry, error) {
+	targetPath := ResolvePath(configPath)
+	cfg, err := Load(targetPath)
+	if err != nil {
+		return targetPath, nil, err
+	}
+	entries := make([]mcpauth.StaticTokenEntry, len(cfg.Auth.Tokens.Entries))
+	copy(entries, cfg.Auth.Tokens.Entries)
+	return targetPath, entries, nil
+}
+
+// RevokeStaticTokenEntry removes a named static token entry from the Folio config file atomically.
+func RevokeStaticTokenEntry(configPath, name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", fmt.Errorf("token name is required")
+	}
+	targetPath := ResolvePath(configPath)
+	if _, err := os.Stat(targetPath); err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("config file %s does not exist", targetPath)
+		}
+		return "", fmt.Errorf("stat config %q: %w", targetPath, err)
+	}
+
+	cfg, err := Load(targetPath)
+	if err != nil {
+		return "", err
+	}
+
+	found := false
+	remaining := make([]mcpauth.StaticTokenEntry, 0, len(cfg.Auth.Tokens.Entries))
+	for _, entry := range cfg.Auth.Tokens.Entries {
+		if strings.EqualFold(strings.TrimSpace(entry.Name), name) {
+			found = true
+			continue
+		}
+		remaining = append(remaining, entry)
+	}
+	if !found {
+		return "", fmt.Errorf("token entry %q not found in %s", name, targetPath)
+	}
+
+	cfg.Auth.Tokens.Entries = remaining
+	if err := cfg.Validate(); err != nil {
+		return "", err
+	}
+	if err := writeConfigAtomic(targetPath, cfg); err != nil {
+		return "", err
+	}
+	return targetPath, nil
+}
+
+func writeConfigAtomic(targetPath string, cfg *Config) error {
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o750); err != nil {
-		return "", fmt.Errorf("create config directory: %w", err)
+		return fmt.Errorf("create config directory: %w", err)
 	}
 
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
-		return "", fmt.Errorf("marshal config: %w", err)
+		return fmt.Errorf("marshal config: %w", err)
 	}
 
 	// Write atomically via temp file in the same directory with 0600 permissions.
 	tmp, err := os.CreateTemp(filepath.Dir(targetPath), ".folio-config-*.tmp")
 	if err != nil {
-		return "", fmt.Errorf("create temp config: %w", err)
+		return fmt.Errorf("create temp config: %w", err)
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -115,19 +177,18 @@ func SaveStaticTokenEntry(configPath string, entry mcpauth.StaticTokenEntry) (st
 
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return "", fmt.Errorf("chmod temp config: %w", err)
+		return fmt.Errorf("chmod temp config: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return "", fmt.Errorf("write temp config: %w", err)
+		return fmt.Errorf("write temp config: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("close temp config: %w", err)
+		return fmt.Errorf("close temp config: %w", err)
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return "", fmt.Errorf("replace config %q: %w", targetPath, err)
+		return fmt.Errorf("replace config %q: %w", targetPath, err)
 	}
 	cleanup = false
-
-	return targetPath, nil
+	return nil
 }

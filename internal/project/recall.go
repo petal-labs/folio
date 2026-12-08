@@ -30,10 +30,12 @@ func (e *Engine) Recall(ctx context.Context, slug, query string, opts *RecallOpt
 		"activity": true,
 		"entities": true,
 	}
+	includeHistory := false
 	if opts != nil {
 		if opts.Limit > 0 {
 			limit = min(opts.Limit, MaxRecallLimit)
 		}
+		includeHistory = opts.IncludeHistory
 		if len(opts.Sources) > 0 {
 			want = make(map[string]bool, len(opts.Sources))
 			for _, src := range opts.Sources {
@@ -67,7 +69,7 @@ func (e *Engine) Recall(ctx context.Context, slug, query string, opts *RecallOpt
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hits := e.recallCanonicalState(ctx, ns, query, limit)
+			hits := e.recallCanonicalState(ctx, ns, query, limit, includeHistory)
 			mu.Lock()
 			res.CanonicalState = hits
 			mu.Unlock()
@@ -111,7 +113,153 @@ func (e *Engine) Recall(ctx context.Context, slug, query string, opts *RecallOpt
 	return res, nil
 }
 
-func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, limit int) []CanonicalHit {
+// SearchAll fans out Recall across accessible projects, tagging every hit with its
+// originating project slug and returning merged, score-ranked results.
+func (e *Engine) SearchAll(ctx context.Context, query string, opts *SearchAllOpts) (*RecallResult, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, fmt.Errorf("%w: query cannot be empty", ErrInvalidInput)
+	}
+
+	status := "active"
+	limit := DefaultRecallLimit
+	var recallOpts RecallOpts
+	var allowFn func(slug, namespace string) bool
+
+	if opts != nil {
+		if strings.TrimSpace(opts.Status) != "" {
+			status = opts.Status
+		}
+		recallOpts = opts.RecallOpts
+		if recallOpts.Limit > 0 {
+			limit = min(recallOpts.Limit, MaxRecallLimit)
+		}
+		allowFn = opts.AllowedProjects
+	}
+	recallOpts.Limit = limit
+
+	// Validate sources eagerly even if there are 0 projects.
+	for _, src := range recallOpts.Sources {
+		switch strings.ToLower(strings.TrimSpace(src)) {
+		case "state", "notes", "activity", "entities":
+		default:
+			return nil, fmt.Errorf("%w: unknown recall source %q (supported: state, notes, activity, entities)", ErrInvalidInput, src)
+		}
+	}
+
+	projects, err := e.List(ctx, &ListOpts{Status: status})
+	if err != nil {
+		return nil, err
+	}
+
+	accessible := make([]ProjectMeta, 0, len(projects))
+	for _, p := range projects {
+		if allowFn != nil && !allowFn(p.Slug, p.Namespace) {
+			continue
+		}
+		accessible = append(accessible, p)
+	}
+
+	out := &RecallResult{
+		Project:          "*",
+		SearchedProjects: make([]string, 0, len(accessible)),
+		Query:            query,
+		CanonicalState:   []CanonicalHit{},
+		Notes:            []NoteHit{},
+		Activity:         []ActivityHit{},
+		Entities:         []EntitySummary{},
+	}
+	if len(accessible) == 0 {
+		return out, nil
+	}
+
+	for _, p := range accessible {
+		out.SearchedProjects = append(out.SearchedProjects, p.Slug)
+	}
+
+	var (
+		wg  sync.WaitGroup
+		mu  sync.Mutex
+		sem = make(chan struct{}, 8)
+	)
+
+	for _, p := range accessible {
+		proj := p
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			r, recErr := e.Recall(ctx, proj.Slug, query, &recallOpts)
+			if recErr != nil || r == nil {
+				return
+			}
+
+			mu.Lock()
+			for _, h := range r.CanonicalState {
+				h.Project = proj.Slug
+				out.CanonicalState = append(out.CanonicalState, h)
+			}
+			for _, h := range r.Notes {
+				h.Project = proj.Slug
+				out.Notes = append(out.Notes, h)
+			}
+			for _, h := range r.Activity {
+				h.Project = proj.Slug
+				out.Activity = append(out.Activity, h)
+			}
+			for _, ent := range r.Entities {
+				ent.Project = proj.Slug
+				out.Entities = append(out.Entities, ent)
+			}
+			mu.Unlock()
+		}()
+	}
+
+	wg.Wait()
+
+	sort.Slice(out.CanonicalState, func(i, j int) bool {
+		if out.CanonicalState[i].Score != out.CanonicalState[j].Score {
+			return out.CanonicalState[i].Score > out.CanonicalState[j].Score
+		}
+		return out.CanonicalState[i].UpdatedAt.After(out.CanonicalState[j].UpdatedAt)
+	})
+	if len(out.CanonicalState) > limit {
+		out.CanonicalState = out.CanonicalState[:limit]
+	}
+
+	sort.Slice(out.Notes, func(i, j int) bool {
+		return out.Notes[i].Score > out.Notes[j].Score
+	})
+	if len(out.Notes) > limit {
+		out.Notes = out.Notes[:limit]
+	}
+
+	sort.Slice(out.Activity, func(i, j int) bool {
+		if out.Activity[i].Score != out.Activity[j].Score {
+			return out.Activity[i].Score > out.Activity[j].Score
+		}
+		return out.Activity[i].Timestamp.After(out.Activity[j].Timestamp)
+	})
+	if len(out.Activity) > limit {
+		out.Activity = out.Activity[:limit]
+	}
+
+	sort.Slice(out.Entities, func(i, j int) bool {
+		if out.Entities[i].MentionCount != out.Entities[j].MentionCount {
+			return out.Entities[i].MentionCount > out.Entities[j].MentionCount
+		}
+		return out.Entities[i].Name < out.Entities[j].Name
+	})
+	if len(out.Entities) > limit {
+		out.Entities = out.Entities[:limit]
+	}
+
+	return out, nil
+}
+
+func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, limit int, includeHistory bool) []CanonicalHit {
 	tokens := queryTokens(query)
 	lowerQ := strings.ToLower(query)
 
@@ -131,6 +279,7 @@ func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, lim
 					Content:   d.Statement,
 					Status:    string(d.Status),
 					Rationale: d.Rationale,
+					Pinned:    d.Pinned,
 					Version:   d.Version,
 					Agent:     d.Agent,
 					UpdatedAt: d.UpdatedAt,
@@ -153,6 +302,7 @@ func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, lim
 					Key:       t.Key,
 					Content:   content,
 					Status:    string(t.Status),
+					Pinned:    t.Pinned,
 					Version:   t.Version,
 					Agent:     t.Agent,
 					UpdatedAt: t.UpdatedAt,
@@ -170,6 +320,7 @@ func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, lim
 					Kind:      string(KindFact),
 					Key:       f.Key,
 					Content:   f.Content,
+					Pinned:    f.Pinned,
 					Version:   f.Version,
 					Agent:     f.Agent,
 					UpdatedAt: f.UpdatedAt,
@@ -188,6 +339,17 @@ func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, lim
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
+	if includeHistory {
+		for i := range hits {
+			fullKey, err := canonicalContextKey(UpdateKind(hits[i].Kind), hits[i].Key)
+			if err != nil {
+				continue
+			}
+			if hist, err := e.readContextHistory(ctx, ns, fullKey, 10); err == nil && len(hist) > 0 {
+				hits[i].History = hist
+			}
+		}
+	}
 	if hits == nil {
 		return []CanonicalHit{}
 	}
@@ -195,12 +357,13 @@ func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, lim
 }
 
 type noteIndexEntry struct {
-	DocumentID string    `json:"document_id"`
-	Key        string    `json:"key,omitempty"`
-	Title      string    `json:"title,omitempty"`
-	Source     string    `json:"source,omitempty"`
-	Agent      string    `json:"agent,omitempty"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	DocumentID  string    `json:"document_id"`
+	Key         string    `json:"key,omitempty"`
+	Title       string    `json:"title,omitempty"`
+	Source      string    `json:"source,omitempty"`
+	Agent       string    `json:"agent,omitempty"`
+	ContentHash string    `json:"content_hash,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 func (e *Engine) recallNotes(ctx context.Context, ns, query string, limit int) []NoteHit {
