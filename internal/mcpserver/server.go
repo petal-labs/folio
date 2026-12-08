@@ -14,8 +14,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
-
 	"github.com/petal-labs/cortex/v2/pkg/mcpauth"
+
 	"github.com/petal-labs/folio/internal/project"
 )
 
@@ -158,6 +158,9 @@ func (s *Server) registerTools() {
 			mcp.WithString("category",
 				mcp.Description("Optional category label (used when kind=\"fact\")"),
 			),
+			mcp.WithBoolean("pinned",
+				mcp.Description("Pin this decision, task, or fact so it always appears at the top of project_brief even as the project grows"),
+			),
 			mcp.WithString("agent",
 				mcp.Description("Optional calling agent/client identifier (e.g., claude-code, codex, antigravity). Auto-detected from token or MCP client info when omitted."),
 			),
@@ -187,6 +190,9 @@ func (s *Server) registerTools() {
 				mcp.Description("Optional subset of sources to search: state, notes, activity, entities (defaults to all)"),
 				mcp.WithStringEnumItems([]string{"state", "notes", "activity", "entities"}),
 			),
+			mcp.WithBoolean("include_history",
+				mcp.Description("Attach version history (previous values and agents) to matching canonical state entries (default: false)"),
+			),
 		),
 		s.handleProjectRecall,
 	)
@@ -194,7 +200,7 @@ func (s *Server) registerTools() {
 	// 5. project_forget
 	s.mcp.AddTool(
 		mcp.NewTool("project_forget",
-			mcp.WithDescription("Remove a stale task or fact, or mark an outdated decision as superseded so the project brief stays concise and accurate."),
+			mcp.WithDescription("Remove a stale task, fact, or note, or mark an outdated decision as superseded so the project brief stays concise and accurate."),
 			mcp.WithString("project",
 				mcp.Required(),
 				mcp.Description("Project slug"),
@@ -202,7 +208,7 @@ func (s *Server) registerTools() {
 			mcp.WithString("kind",
 				mcp.Required(),
 				mcp.Description("Item category to forget"),
-				mcp.Enum("decision", "task", "fact"),
+				mcp.Enum("decision", "task", "fact", "note"),
 			),
 			mcp.WithString("key",
 				mcp.Required(),
@@ -351,6 +357,10 @@ func (s *Server) handleProjectUpdate(ctx context.Context, req mcp.CallToolReques
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	pinned, err := optBoolPtr(args, "pinned")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	explicitAgent, err := optString(args, "agent", "")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -370,6 +380,7 @@ func (s *Server) handleProjectUpdate(ctx context.Context, req mcp.CallToolReques
 		Title:           title,
 		Owner:           owner,
 		Category:        category,
+		Pinned:          pinned,
 		Agent:           resolveAgent(ctx, explicitAgent),
 		ExpectedVersion: expectedVer,
 	})
@@ -416,10 +427,15 @@ func (s *Server) handleProjectRecall(ctx context.Context, req mcp.CallToolReques
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	includeHistory, err := optBool(args, "include_history", false)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
 	res, err := s.engine.Recall(ctx, slug, query, &project.RecallOpts{
-		Limit:   limit,
-		Sources: sources,
+		Limit:          limit,
+		Sources:        sources,
+		IncludeHistory: includeHistory,
 	})
 	if err != nil {
 		return s.toolError("project_recall", err), nil
@@ -642,6 +658,18 @@ func optBool(args map[string]any, name string, def bool) (bool, error) {
 		return false, fmt.Errorf("parameter %q must be a boolean", name)
 	}
 	return b, nil
+}
+
+func optBoolPtr(args map[string]any, name string) (*bool, error) {
+	raw, exists := args[name]
+	if !exists || raw == nil {
+		return nil, nil
+	}
+	b, ok := raw.(bool)
+	if !ok {
+		return nil, fmt.Errorf("parameter %q must be a boolean", name)
+	}
+	return &b, nil
 }
 
 func optInt(args map[string]any, name string, def int) (int, error) {

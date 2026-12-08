@@ -3,6 +3,7 @@ package project
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -36,6 +37,9 @@ func (e *Engine) Brief(ctx context.Context, slug string, opts *BriefOpts) (*Brie
 			activeDecisions = append(activeDecisions, d)
 		}
 	}
+	sort.SliceStable(activeDecisions, func(i, j int) bool {
+		return activeDecisions[i].Pinned && !activeDecisions[j].Pinned
+	})
 	decisionsTruncated := false
 	if len(activeDecisions) > MaxBriefSectionItems {
 		activeDecisions = activeDecisions[:MaxBriefSectionItems]
@@ -53,6 +57,9 @@ func (e *Engine) Brief(ctx context.Context, slug string, opts *BriefOpts) (*Brie
 		}
 		tasks = append(tasks, t)
 	}
+	sort.SliceStable(tasks, func(i, j int) bool {
+		return tasks[i].Pinned && !tasks[j].Pinned
+	})
 	tasksTruncated := false
 	if len(tasks) > MaxBriefSectionItems {
 		tasks = tasks[:MaxBriefSectionItems]
@@ -63,6 +70,9 @@ func (e *Engine) Brief(ctx context.Context, slug string, opts *BriefOpts) (*Brie
 	if err != nil {
 		return nil, err
 	}
+	sort.SliceStable(facts, func(i, j int) bool {
+		return facts[i].Pinned && !facts[j].Pinned
+	})
 	factsTruncated := false
 	if len(facts) > MaxBriefSectionItems {
 		facts = facts[:MaxBriefSectionItems]
@@ -129,7 +139,11 @@ func RenderBriefMarkdown(b *Brief) string {
 	if len(b.Decisions) > 0 {
 		sb.WriteString("\n## Canonical Decisions\n")
 		for _, d := range b.Decisions {
-			fmt.Fprintf(&sb, "- **`%s`** (v%d, `%s`): %s", d.Key, d.Version, d.Agent, d.Statement)
+			pin := ""
+			if d.Pinned {
+				pin = "[pinned] "
+			}
+			fmt.Fprintf(&sb, "- %s**`%s`** (v%d, `%s`): %s", pin, d.Key, d.Version, d.Agent, d.Statement)
 			if d.Rationale != "" {
 				fmt.Fprintf(&sb, " — *%s*", d.Rationale)
 			}
@@ -143,7 +157,11 @@ func RenderBriefMarkdown(b *Brief) string {
 	if len(b.Tasks) > 0 {
 		sb.WriteString("\n## Tasks\n")
 		for _, t := range b.Tasks {
-			fmt.Fprintf(&sb, "- [%s] **`%s`**: %s", t.Status, t.Key, t.Title)
+			pin := ""
+			if t.Pinned {
+				pin = "[pinned] "
+			}
+			fmt.Fprintf(&sb, "- %s[%s] **`%s`**: %s", pin, t.Status, t.Key, t.Title)
 			if t.Owner != "" {
 				fmt.Fprintf(&sb, " (@%s)", t.Owner)
 			}
@@ -160,7 +178,11 @@ func RenderBriefMarkdown(b *Brief) string {
 	if len(b.Facts) > 0 {
 		sb.WriteString("\n## Pinned Facts\n")
 		for _, f := range b.Facts {
-			fmt.Fprintf(&sb, "- **`%s`**: %s", f.Key, f.Content)
+			pin := ""
+			if f.Pinned {
+				pin = "[pinned] "
+			}
+			fmt.Fprintf(&sb, "- %s**`%s`**: %s", pin, f.Key, f.Content)
 			if f.Agent != "" {
 				fmt.Fprintf(&sb, " (`%s`)", f.Agent)
 			}

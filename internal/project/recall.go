@@ -30,10 +30,12 @@ func (e *Engine) Recall(ctx context.Context, slug, query string, opts *RecallOpt
 		"activity": true,
 		"entities": true,
 	}
+	includeHistory := false
 	if opts != nil {
 		if opts.Limit > 0 {
 			limit = min(opts.Limit, MaxRecallLimit)
 		}
+		includeHistory = opts.IncludeHistory
 		if len(opts.Sources) > 0 {
 			want = make(map[string]bool, len(opts.Sources))
 			for _, src := range opts.Sources {
@@ -67,7 +69,7 @@ func (e *Engine) Recall(ctx context.Context, slug, query string, opts *RecallOpt
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hits := e.recallCanonicalState(ctx, ns, query, limit)
+			hits := e.recallCanonicalState(ctx, ns, query, limit, includeHistory)
 			mu.Lock()
 			res.CanonicalState = hits
 			mu.Unlock()
@@ -111,7 +113,7 @@ func (e *Engine) Recall(ctx context.Context, slug, query string, opts *RecallOpt
 	return res, nil
 }
 
-func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, limit int) []CanonicalHit {
+func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, limit int, includeHistory bool) []CanonicalHit {
 	tokens := queryTokens(query)
 	lowerQ := strings.ToLower(query)
 
@@ -131,6 +133,7 @@ func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, lim
 					Content:   d.Statement,
 					Status:    string(d.Status),
 					Rationale: d.Rationale,
+					Pinned:    d.Pinned,
 					Version:   d.Version,
 					Agent:     d.Agent,
 					UpdatedAt: d.UpdatedAt,
@@ -153,6 +156,7 @@ func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, lim
 					Key:       t.Key,
 					Content:   content,
 					Status:    string(t.Status),
+					Pinned:    t.Pinned,
 					Version:   t.Version,
 					Agent:     t.Agent,
 					UpdatedAt: t.UpdatedAt,
@@ -170,6 +174,7 @@ func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, lim
 					Kind:      string(KindFact),
 					Key:       f.Key,
 					Content:   f.Content,
+					Pinned:    f.Pinned,
 					Version:   f.Version,
 					Agent:     f.Agent,
 					UpdatedAt: f.UpdatedAt,
@@ -187,6 +192,17 @@ func (e *Engine) recallCanonicalState(ctx context.Context, ns, query string, lim
 	})
 	if len(hits) > limit {
 		hits = hits[:limit]
+	}
+	if includeHistory {
+		for i := range hits {
+			fullKey, err := canonicalContextKey(UpdateKind(hits[i].Kind), hits[i].Key)
+			if err != nil {
+				continue
+			}
+			if hist, err := e.readContextHistory(ctx, ns, fullKey, 10); err == nil && len(hist) > 0 {
+				hits[i].History = hist
+			}
+		}
 	}
 	if hits == nil {
 		return []CanonicalHit{}

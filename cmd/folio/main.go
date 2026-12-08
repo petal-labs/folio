@@ -11,9 +11,9 @@ import (
 	"syscall"
 	"text/tabwriter"
 
+	"github.com/petal-labs/cortex/v2/pkg/mcpauth"
 	"github.com/spf13/cobra"
 
-	"github.com/petal-labs/cortex/v2/pkg/mcpauth"
 	"github.com/petal-labs/folio/internal/config"
 	"github.com/petal-labs/folio/internal/mcpserver"
 	"github.com/petal-labs/folio/internal/project"
@@ -48,6 +48,8 @@ func newRootCmd() *cobra.Command {
 		newListCmd(&configPath),
 		newBriefCmd(&configPath),
 		newLogCmd(&configPath),
+		newNotesCmd(&configPath),
+		newHistoryCmd(&configPath),
 		newUpdateCmd(&configPath),
 		newRecallCmd(&configPath),
 		newForgetCmd(&configPath),
@@ -143,7 +145,7 @@ func newServeCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer client.Close()
+			defer func() { _ = client.Close() }()
 
 			engine, err := project.NewEngine(client, &project.EngineOpts{
 				HasEmbeddings: cfg.HasEmbeddings(),
@@ -405,6 +407,87 @@ func newLogCmd(configPath *string) *cobra.Command {
 	return cmd
 }
 
+func newNotesCmd(configPath *string) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "notes <slug>",
+		Short: "List stored notes for a project",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			notes, err := engine.ListNotes(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return printJSON(notes)
+			}
+			if len(notes) == 0 {
+				fmt.Println("No notes stored yet.")
+				return nil
+			}
+			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "KEY\tVERSION\tUPDATED\tBY\tTITLE")
+			for _, n := range notes {
+				fmt.Fprintf(tw, "%s\tv%d\t%s\t%s\t%s\n",
+					n.Key, n.Version, n.UpdatedAt.UTC().Format("2006-01-02 15:04Z"), n.Agent, n.Title)
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON")
+	return cmd
+}
+
+func newHistoryCmd(configPath *string) *cobra.Command {
+	var (
+		limit  int
+		asJSON bool
+	)
+	cmd := &cobra.Command{
+		Use:   "history <slug> <kind> [key]",
+		Short: "View version history for a goal, decision, task, fact, or note",
+		Args:  cobra.RangeArgs(2, 3),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			key := ""
+			if len(args) == 3 {
+				key = args[2]
+			}
+			entries, err := engine.History(cmd.Context(), args[0], project.UpdateKind(args[1]), key, limit)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return printJSON(entries)
+			}
+			if len(entries) == 0 {
+				fmt.Println("No version history found.")
+				return nil
+			}
+			for _, h := range entries {
+				valJSON, _ := json.Marshal(h.Value)
+				fmt.Printf("v%d  %s  [%s]  (%s)  %s\n",
+					h.Version, h.UpdatedAt.UTC().Format("2006-01-02 15:04Z"), h.Agent, h.Operation, string(valJSON))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum versions to display")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output JSON")
+	return cmd
+}
+
 func newUpdateCmd(configPath *string) *cobra.Command {
 	var (
 		kind      string
@@ -414,6 +497,7 @@ func newUpdateCmd(configPath *string) *cobra.Command {
 		title     string
 		owner     string
 		category  string
+		pinned    bool
 		agent     string
 	)
 	cmd := &cobra.Command{
@@ -427,6 +511,12 @@ func newUpdateCmd(configPath *string) *cobra.Command {
 			}
 			defer closeFn()
 
+			var pinnedPtr *bool
+			if cmd.Flags().Changed("pinned") {
+				p := pinned
+				pinnedPtr = &p
+			}
+
 			res, err := engine.Update(cmd.Context(), project.UpdateInput{
 				Project:   args[0],
 				Kind:      project.UpdateKind(kind),
@@ -437,6 +527,7 @@ func newUpdateCmd(configPath *string) *cobra.Command {
 				Title:     title,
 				Owner:     owner,
 				Category:  category,
+				Pinned:    pinnedPtr,
 				Agent:     agent,
 			})
 			if err != nil {
@@ -452,14 +543,16 @@ func newUpdateCmd(configPath *string) *cobra.Command {
 	cmd.Flags().StringVar(&title, "title", "", "Display title")
 	cmd.Flags().StringVar(&owner, "owner", "", "Task owner")
 	cmd.Flags().StringVar(&category, "category", "", "Fact category")
+	cmd.Flags().BoolVar(&pinned, "pinned", false, "Pin this decision, task, or fact at the top of project_brief")
 	cmd.Flags().StringVar(&agent, "agent", "cli", "Attribution label")
 	return cmd
 }
 
 func newRecallCmd(configPath *string) *cobra.Command {
 	var (
-		limit   int
-		sources []string
+		limit          int
+		sources        []string
+		includeHistory bool
 	)
 	cmd := &cobra.Command{
 		Use:   "recall <slug> <query>",
@@ -473,8 +566,9 @@ func newRecallCmd(configPath *string) *cobra.Command {
 			defer closeFn()
 
 			res, err := engine.Recall(cmd.Context(), args[0], args[1], &project.RecallOpts{
-				Limit:   limit,
-				Sources: sources,
+				Limit:          limit,
+				Sources:        sources,
+				IncludeHistory: includeHistory,
 			})
 			if err != nil {
 				return err
@@ -484,6 +578,7 @@ func newRecallCmd(configPath *string) *cobra.Command {
 	}
 	cmd.Flags().IntVar(&limit, "limit", project.DefaultRecallLimit, "Max results per category")
 	cmd.Flags().StringSliceVar(&sources, "source", nil, "Filter sources: state, notes, activity, entities")
+	cmd.Flags().BoolVar(&includeHistory, "include-history", false, "Include version history for matching canonical state items")
 	return cmd
 }
 
