@@ -33,7 +33,7 @@ make build
 
 ## Quick Start
 
-Running a single local Streamable HTTP daemon lets multiple agents (Claude Code, Codex, Antigravity, OpenCode) share one local SQLite database cleanly without cross-process lock contention.
+Running a single local Streamable HTTP daemon lets multiple agents (Claude Code, Codex, Antigravity, OpenCode, T3 Code) share one local SQLite database cleanly without cross-process lock contention.
 
 ### 1. Create a token for each agent
 
@@ -42,6 +42,7 @@ Running a single local Streamable HTTP daemon lets multiple agents (Claude Code,
 ./folio token create --name codex --save
 ./folio token create --name antigravity --save
 ./folio token create --name opencode --save
+./folio token create --name t3code --save
 
 # Optionally restrict a token to specific projects:
 ./folio token create --name research-bot --projects tahiti,folio --save
@@ -63,9 +64,11 @@ auth:
         token_sha256: "<64-char-hex-hash>"
       - name: opencode
         token_sha256: "<64-char-hex-hash>"
+      - name: t3code
+        token_sha256: "<64-char-hex-hash>"
 ```
 
-When a client sends `Authorization: Bearer folio_...`, Folio hashes the incoming token, matches it against `token_sha256` in `~/.folio/config.yaml`, and automatically attributes every update to that entry's `name` (`claude-code`, `codex`, `antigravity`, `opencode`)—even when the model omits the `agent` parameter.
+When a client sends `Authorization: Bearer folio_...`, Folio hashes the incoming token, matches it against `token_sha256` in `~/.folio/config.yaml`, and automatically attributes every update to that entry's `name` (`claude-code`, `codex`, `antigravity`, `opencode`, `t3code`)—even when the model omits the `agent` parameter.
 
 ### 2. Start Folio
 
@@ -151,6 +154,44 @@ If you prefer keeping the token out of `opencode.json` (for example in a committ
 ```
 
 Restart OpenCode and verify the connection with `opencode mcp list`.
+
+### T3 Code
+
+T3 Code lets you configure Folio once and share it across supported providers (Claude, Codex, OpenCode, Antigravity, Grok Build, Kiro).
+
+**Option A — Via Settings UI (stores token in T3 Code's secret store):**
+
+1. Open **Settings → Tools** in T3 Code.
+2. Add a new MCP server:
+   - **Name:** `folio`
+   - **URL:** `http://127.0.0.1:9820/mcp`
+   - **Header:** `Authorization` = `Bearer folio_YOUR_T3CODE_TOKEN` (mark as **Secret** so it is saved in T3 Code's secret store instead of plaintext in `settings.json`).
+3. Start a new thread (or run **Restart agent session** from `Cmd/Ctrl+K`).
+
+**Option B — Via `~/.t3/userdata/settings.json`:**
+
+Export the raw token in your shell profile (`~/.zshrc` / `~/.bashrc`; on macOS and Linux, T3 Code loads login shell variables for the desktop app too):
+
+```bash
+export FOLIO_TOKEN_T3CODE="folio_YOUR_T3CODE_TOKEN"
+```
+
+Then add `folio` under `mcpServers` in `~/.t3/userdata/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "folio": {
+      "url": "http://127.0.0.1:9820/mcp",
+      "headers": {
+        "Authorization": "Bearer ${FOLIO_TOKEN_T3CODE}"
+      }
+    }
+  }
+}
+```
+
+> **Note on T3 Code MCP injection:** T3 Code injects its shared `mcpServers` *on top of* each provider's own MCP config (`~/.claude.json`, `~/.codex/config.toml`, `~/.config/opencode/opencode.json`, etc.). To avoid duplicate `folio` entries, configure Folio in **either** T3 Code **or** the individual agents' configs—not both. Configuring it centrally in T3 Code is the fastest setup (updates are attributed to `t3code` unless the model passes `agent` explicitly), while configuring each agent individually preserves distinct per-agent provenance (`claude-code`, `codex`, `opencode`, `antigravity`).
 
 ### Recommended Agent Instruction Snippet
 
