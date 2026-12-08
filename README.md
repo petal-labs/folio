@@ -33,7 +33,7 @@ make build
 
 ## Quick Start
 
-Running a single local Streamable HTTP daemon lets multiple agents (Claude Code, Codex, Antigravity) share one local SQLite database cleanly without cross-process lock contention.
+Running a single local Streamable HTTP daemon lets multiple agents (Claude Code, Codex, Antigravity, OpenCode) share one local SQLite database cleanly without cross-process lock contention.
 
 ### 1. Create a token for each agent
 
@@ -41,6 +41,7 @@ Running a single local Streamable HTTP daemon lets multiple agents (Claude Code,
 ./folio token create --name claude-code --save
 ./folio token create --name codex --save
 ./folio token create --name antigravity --save
+./folio token create --name opencode --save
 
 # Optionally restrict a token to specific projects:
 ./folio token create --name research-bot --projects tahiti,folio --save
@@ -60,9 +61,11 @@ auth:
         token_sha256: "<64-char-hex-hash>"
       - name: antigravity
         token_sha256: "<64-char-hex-hash>"
+      - name: opencode
+        token_sha256: "<64-char-hex-hash>"
 ```
 
-When a client sends `Authorization: Bearer folio_...`, Folio hashes the incoming token, matches it against `token_sha256` in `~/.folio/config.yaml`, and automatically attributes every update to that entry's `name` (`claude-code`, `codex`, `antigravity`)—even when the model omits the `agent` parameter.
+When a client sends `Authorization: Bearer folio_...`, Folio hashes the incoming token, matches it against `token_sha256` in `~/.folio/config.yaml`, and automatically attributes every update to that entry's `name` (`claude-code`, `codex`, `antigravity`, `opencode`)—even when the model omits the `agent` parameter.
 
 ### 2. Start Folio
 
@@ -120,6 +123,34 @@ Add Folio to your MCP server configuration pointing at the Streamable HTTP endpo
   }
 }
 ```
+
+### OpenCode (`~/.config/opencode/opencode.json`)
+
+Add Folio under the `mcp` key in your global `~/.config/opencode/opencode.json` (or a project-root `opencode.json`). Set `"oauth": false` so OpenCode authenticates with the static Bearer token instead of attempting OAuth discovery:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "folio": {
+      "type": "remote",
+      "url": "http://127.0.0.1:9820/mcp",
+      "oauth": false,
+      "headers": {
+        "Authorization": "Bearer folio_YOUR_OPENCODE_TOKEN"
+      }
+    }
+  }
+}
+```
+
+If you prefer keeping the token out of `opencode.json` (for example in a committed repo config), OpenCode supports `{env:VAR}` substitution (not `${VAR}`):
+
+```json
+"Authorization": "Bearer {env:FOLIO_TOKEN_OPENCODE}"
+```
+
+Restart OpenCode and verify the connection with `opencode mcp list`.
 
 ### Recommended Agent Instruction Snippet
 
