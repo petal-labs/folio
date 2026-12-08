@@ -891,6 +891,54 @@ func (e *Engine) ListNotes(ctx context.Context, slug string) ([]NoteSummary, err
 	return notes, nil
 }
 
+// GetNoteBody retrieves the metadata and full body of a stored note by canonical key.
+func (e *Engine) GetNoteBody(ctx context.Context, slug, key string) (*NoteSummary, string, error) {
+	meta, err := e.Resolve(ctx, slug)
+	if err != nil {
+		return nil, "", err
+	}
+	normKey, err := NormalizeKey(key)
+	if err != nil {
+		return nil, "", err
+	}
+	indexKey, docID, err := e.findNoteEntry(ctx, meta.Namespace, normKey)
+	if err != nil {
+		return nil, "", err
+	}
+	res, err := e.client.Context().Get(ctx, meta.Namespace, indexKey, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if !res.Exists {
+		return nil, "", fmt.Errorf("%w: note %q", ErrNotFound, normKey)
+	}
+	idx, err := decodeContextValue[noteIndexEntry](res.Value)
+	if err != nil {
+		return nil, "", err
+	}
+	doc, err := e.client.Knowledge().GetDocument(ctx, meta.Namespace, docID)
+	if err != nil {
+		return nil, "", fmt.Errorf("fetch note document %q: %w", docID, err)
+	}
+	summary := &NoteSummary{
+		Key:        normKey,
+		DocumentID: docID,
+		Title:      idx.Title,
+		Source:     idx.Source,
+		Agent:      idx.Agent,
+		Version:    res.Version,
+		UpdatedAt:  idx.UpdatedAt,
+	}
+	if summary.Title == "" && doc != nil {
+		summary.Title = doc.Title
+	}
+	body := ""
+	if doc != nil {
+		body = doc.Content
+	}
+	return summary, body, nil
+}
+
 // History returns the version history of a canonical project item (goal, decision, task, fact, or note).
 func (e *Engine) History(ctx context.Context, slug string, kind UpdateKind, key string, limit int) ([]HistoryEntry, error) {
 	meta, err := e.Resolve(ctx, slug)

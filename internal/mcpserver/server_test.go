@@ -497,3 +497,168 @@ func TestCrossProjectRecallEnforcesNamespaceScoping(t *testing.T) {
 		t.Fatalf("scoped cross-project recall leaked unauthorized project: %+v", scopedOut.CanonicalState)
 	}
 }
+
+func TestVersionConflictJSONPayloadAndInvalidParams(t *testing.T) {
+	srv := newTestServer(t)
+	ctx := context.Background()
+
+	// Seed v1 decision.
+	res, err := srv.handleProjectUpdate(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "project_update",
+			Arguments: map[string]any{
+				"project": "edge-proj",
+				"kind":    "decision",
+				"key":     "db",
+				"content": "Use SQLite",
+				"agent":   "claude-code",
+			},
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("seed v1 failed: err=%v res=%+v", err, res)
+	}
+
+	// Update to v2.
+	if _, err := srv.handleProjectUpdate(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "project_update",
+			Arguments: map[string]any{
+				"project": "edge-proj",
+				"kind":    "decision",
+				"key":     "db",
+				"content": "Use Postgres",
+				"agent":   "codex",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale write with expected_version=1 returns structured version_conflict JSON.
+	conflictRes, err := srv.handleProjectUpdate(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "project_update",
+			Arguments: map[string]any{
+				"project":          "edge-proj",
+				"kind":             "decision",
+				"key":              "db",
+				"content":          "Stale overwrite",
+				"expected_version": float64(1),
+			},
+		},
+	})
+	if err != nil || !conflictRes.IsError {
+		t.Fatalf("expected conflict error result, got err=%v res=%+v", err, conflictRes)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(extractText(conflictRes)), &payload); err != nil {
+		t.Fatalf("expected JSON conflict payload, got %q: %v", extractText(conflictRes), err)
+	}
+	if payload["error"] != "version_conflict" || payload["current_agent"] != "codex" {
+		t.Fatalf("unexpected conflict payload: %+v", payload)
+	}
+
+	// Parameter type validation checks across tools.
+	badCases := []struct {
+		name string
+		call func() (*mcp.CallToolResult, error)
+	}{
+		{
+			name: "non-int recent_limit",
+			call: func() (*mcp.CallToolResult, error) {
+				return srv.handleProjectBrief(ctx, mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Arguments: map[string]any{"project": "edge-proj", "recent_limit": "ten"}},
+				})
+			},
+		},
+		{
+			name: "fractional expected_version",
+			call: func() (*mcp.CallToolResult, error) {
+				return srv.handleProjectUpdate(ctx, mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Arguments: map[string]any{
+						"project": "edge-proj", "kind": "fact", "content": "x", "expected_version": 1.5,
+					}},
+				})
+			},
+		},
+		{
+			name: "non-bool pinned",
+			call: func() (*mcp.CallToolResult, error) {
+				return srv.handleProjectUpdate(ctx, mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Arguments: map[string]any{
+						"project": "edge-proj", "kind": "fact", "content": "x", "pinned": "yes",
+					}},
+				})
+			},
+		},
+		{
+			name: "non-array sources",
+			call: func() (*mcp.CallToolResult, error) {
+				return srv.handleProjectRecall(ctx, mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Arguments: map[string]any{
+						"project": "edge-proj", "query": "db", "sources": "state",
+					}},
+				})
+			},
+		},
+		{
+			name: "invalid status on project_list",
+			call: func() (*mcp.CallToolResult, error) {
+				return srv.handleProjectList(ctx, mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Arguments: map[string]any{"status": "deleted"}},
+				})
+			},
+		},
+		{
+			name: "invalid hard_delete type on project_forget",
+			call: func() (*mcp.CallToolResult, error) {
+				return srv.handleProjectForget(ctx, mcp.CallToolRequest{
+					Params: mcp.CallToolParams{Arguments: map[string]any{
+						"project": "edge-proj", "kind": "decision", "key": "db", "hard_delete": "true",
+					}},
+				})
+			},
+		},
+	}
+
+	for _, tc := range badCases {
+		res, err := tc.call()
+		if err != nil {
+			t.Fatalf("%s returned unexpected protocol error: %v", tc.name, err)
+		}
+		if res == nil || !res.IsError {
+			t.Fatalf("%s expected tool error result, got %+v", tc.name, res)
+		}
+	}
+
+	// Invalid resource URI & scoped authorization rejection.
+	if _, err := parseBriefResourceURI("http://edge-proj/brief"); err == nil {
+		t.Fatal("expected error for non-project URI scheme")
+	}
+	if _, err := parseBriefResourceURI("project://edge-proj/other"); err == nil {
+		t.Fatal("expected error for non-brief URI path")
+	}
+
+	scopedCtx := mcpauth.WithPrincipal(ctx, &mcpauth.Principal{
+		Subject:           "restricted",
+		NamespaceScoped:   true,
+		AllowedNamespaces: []string{"allowed-only"},
+	})
+	if _, err := srv.handleBriefResource(scopedCtx, mcp.ReadResourceRequest{
+		Params: mcp.ReadResourceParams{URI: "project://edge-proj/brief"},
+	}); err == nil {
+		t.Fatal("expected forbidden error on unauthorized brief resource")
+	}
+	if _, err := srv.handleLoadProjectPrompt(scopedCtx, mcp.GetPromptRequest{
+		Params: mcp.GetPromptParams{Name: "load_project", Arguments: map[string]string{"project": "edge-proj"}},
+	}); err == nil {
+		t.Fatal("expected forbidden error on unauthorized load_project prompt")
+	}
+	forgetForbidden, err := srv.handleProjectForget(scopedCtx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Arguments: map[string]any{"project": "edge-proj", "kind": "decision", "key": "db"}},
+	})
+	if err != nil || !forgetForbidden.IsError {
+		t.Fatalf("expected forbidden tool error on project_forget, got err=%v res=%+v", err, forgetForbidden)
+	}
+}

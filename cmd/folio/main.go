@@ -63,6 +63,7 @@ func newRootCmd() *cobra.Command {
 		newBackupCmd(&configPath),
 		newIngestCmd(&configPath),
 		newExportCmd(&configPath),
+		newTUICmd(&configPath),
 		newTokenCmd(&configPath),
 		newTokenHashCmd(),
 	)

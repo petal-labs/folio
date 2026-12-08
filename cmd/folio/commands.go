@@ -12,6 +12,7 @@ import (
 
 	"github.com/petal-labs/folio/internal/config"
 	"github.com/petal-labs/folio/internal/project"
+	"github.com/petal-labs/folio/internal/tui"
 )
 
 func resolveSlugOrBound(explicit string) (string, error) {
@@ -370,4 +371,28 @@ func printCrossProjectSearch(w io.Writer, res *project.RecallResult) error {
 		}
 	}
 	return nil
+}
+
+func newTUICmd(configPath *string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "tui [slug]",
+		Short: "Open the interactive terminal UI to inspect and curate project memory",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			slug := ""
+			if len(args) > 0 {
+				slug = strings.TrimSpace(args[0])
+			} else if bound, _, err := config.FindProjectBinding(""); err == nil && bound != "" {
+				slug = bound
+			}
+
+			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
+			if err != nil {
+				return err
+			}
+			defer closeFn()
+
+			return tui.Run(cmd.Context(), engine, slug)
+		},
+	}
 }
