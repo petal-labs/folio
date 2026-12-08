@@ -1,0 +1,15 @@
+[Unit]
+Description=Folio cross-LLM Project memory MCP server
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/folio serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -16,6 +16,15 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Format check
+        run: |
+          UNFORMATTED=$(gofmt -s -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "The following files are not formatted with gofmt -s:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
       - name: Vet
         run: CGO_ENABLED=1 go vet -tags sqlite_fts5 ./...
 
@@ -24,3 +33,18 @@ jobs:
 
       - name: Build
         run: CGO_ENABLED=1 go build -tags sqlite_fts5 -o folio ./cmd/folio
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.9.0
+          args: --build-tags=sqlite_fts5
