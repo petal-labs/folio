@@ -241,6 +241,155 @@ func (e *Engine) Rename(ctx context.Context, in RenameInput) (*ProjectMeta, erro
 	return meta, nil
 }
 
+// SetStatus transitions a project between active and archived status.
+func (e *Engine) SetStatus(ctx context.Context, slug string, status ProjectStatus, agent string) (*ProjectMeta, error) {
+	normSlug, err := NormalizeSlug(slug)
+	if err != nil {
+		return nil, err
+	}
+	st := ProjectStatus(strings.ToLower(strings.TrimSpace(string(status))))
+	switch st {
+	case StatusActive, StatusArchived:
+	default:
+		return nil, fmt.Errorf("%w: invalid project status %q (supported: active, archived)", ErrInvalidInput, status)
+	}
+	agent = normalizeAgent(agent)
+
+	e.registryMu.Lock()
+	meta, err := e.getRegistryEntry(ctx, normSlug)
+	if err != nil {
+		e.registryMu.Unlock()
+		return nil, err
+	}
+	meta.Status = st
+	meta.UpdatedAt = time.Now().UTC()
+	meta.UpdatedBy = agent
+	if err := e.saveProjectMeta(ctx, *meta, agent); err != nil {
+		e.registryMu.Unlock()
+		return nil, err
+	}
+	e.registryMu.Unlock()
+
+	action := "unarchived"
+	if st == StatusArchived {
+		action = "archived"
+	}
+	e.bestEffortLog(ctx, meta.Namespace, agent, "lifecycle", normSlug, fmt.Sprintf("Project %s", action))
+	return meta, nil
+}
+
+// DeleteProject permanently removes a project's registry entry and all underlying
+// Cortex context keys, knowledge collections, conversation threads, and entities.
+func (e *Engine) DeleteProject(ctx context.Context, slug string) (*DeleteResult, error) {
+	normSlug, err := NormalizeSlug(slug)
+	if err != nil {
+		return nil, err
+	}
+
+	e.registryMu.Lock()
+	meta, err := e.getRegistryEntry(ctx, normSlug)
+	if err != nil {
+		e.registryMu.Unlock()
+		return nil, err
+	}
+	if err := e.client.Context().Delete(ctx, RegistryNamespace, RegistryKeyPrefix+normSlug, nil); err != nil && !errors.Is(err, cortex.ErrNotFound) {
+		e.registryMu.Unlock()
+		return nil, fmt.Errorf("remove project registry entry: %w", err)
+	}
+	e.registryMu.Unlock()
+
+	ns := meta.Namespace
+	e.mu.Lock()
+	delete(e.notesCollections, ns)
+	e.mu.Unlock()
+
+	res := &DeleteResult{
+		Project:   meta.Slug,
+		Namespace: ns,
+	}
+
+	// 1. Delete all context keys in the project's namespace.
+	if keys, err := e.listAllKeys(ctx, ns, ""); err == nil {
+		for _, k := range keys {
+			if delErr := e.client.Context().Delete(ctx, ns, k, nil); delErr == nil {
+				res.ContextKeysDeleted++
+			} else if !errors.Is(delErr, cortex.ErrNotFound) {
+				e.logger.Warn("failed to delete project context key", "project", meta.Slug, "key", k, "err", delErr)
+			}
+		}
+	}
+
+	// 2. Delete all knowledge collections (and their documents/chunks).
+	cursor := ""
+	for range 100 {
+		cols, next, err := e.client.Knowledge().ListCollections(ctx, ns, cursor, 100)
+		if err != nil {
+			e.logger.Warn("failed to list collections during project delete", "project", meta.Slug, "err", err)
+			break
+		}
+		for _, c := range cols {
+			if delErr := e.client.Knowledge().DeleteCollection(ctx, ns, c.ID); delErr == nil {
+				res.CollectionsDeleted++
+			} else if !errors.Is(delErr, cortex.ErrNotFound) {
+				e.logger.Warn("failed to delete knowledge collection", "project", meta.Slug, "collection_id", c.ID, "err", delErr)
+			}
+		}
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+
+	// 3. Clear all conversation threads in the namespace.
+	cursor = ""
+	for range 100 {
+		threads, next, err := e.client.Conversation().ListThreads(ctx, ns, cursor, 100)
+		if err != nil {
+			e.logger.Warn("failed to list threads during project delete", "project", meta.Slug, "err", err)
+			break
+		}
+		for _, th := range threads {
+			if delErr := e.client.Conversation().Clear(ctx, ns, th.ID); delErr == nil {
+				res.ThreadsCleared++
+			} else if !errors.Is(delErr, cortex.ErrNotFound) {
+				e.logger.Warn("failed to clear conversation thread", "project", meta.Slug, "thread_id", th.ID, "err", delErr)
+			}
+		}
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+
+	// 4. Delete all entities in the namespace.
+	cursor = ""
+	for range 100 {
+		listed, err := e.client.Entity().List(ctx, ns, &cortex.EntityListOpts{
+			Cursor: cursor,
+			Limit:  100,
+		})
+		if err != nil || listed == nil {
+			if err != nil {
+				e.logger.Warn("failed to list entities during project delete", "project", meta.Slug, "err", err)
+			}
+			break
+		}
+		for _, ent := range listed.Entities {
+			if delErr := e.client.Entity().Delete(ctx, ns, ent.ID); delErr == nil {
+				res.EntitiesDeleted++
+			} else if !errors.Is(delErr, cortex.ErrNotFound) {
+				e.logger.Warn("failed to delete entity", "project", meta.Slug, "entity_id", ent.ID, "err", delErr)
+			}
+		}
+		if listed.NextCursor == "" {
+			break
+		}
+		cursor = listed.NextCursor
+	}
+
+	return res, nil
+}
+
 // Update routes a project update (goal, decision, task, fact, note, handoff)
 // to the right Cortex primitive, auto-creating the project if it does not yet exist.
 func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, error) {

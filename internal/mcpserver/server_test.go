@@ -425,3 +425,75 @@ func TestToolErrorLogsInternalDetailsServerSide(t *testing.T) {
 		t.Fatalf("expected internal error logged server-side, got:\n%s", logBuf.String())
 	}
 }
+
+func TestCrossProjectRecallEnforcesNamespaceScoping(t *testing.T) {
+	srv := newTestServer(t)
+	ctx := context.Background()
+
+	// Seed two projects with matching keyword "quantum".
+	for _, p := range []string{"public-proj", "secret-proj"} {
+		res, err := srv.handleProjectUpdate(ctx, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{
+				Name: "project_update",
+				Arguments: map[string]any{
+					"project": p,
+					"kind":    "decision",
+					"key":     "crypto-choice",
+					"content": "Adopt post-quantum signatures in " + p,
+				},
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("seed %s failed: err=%v res=%+v", p, err, res)
+		}
+	}
+
+	// Unscoped call with omitted project searches both projects.
+	resAll, err := srv.handleProjectRecall(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "project_recall",
+			Arguments: map[string]any{
+				"query":   "quantum",
+				"sources": []any{"state"},
+			},
+		},
+	})
+	if err != nil || resAll.IsError {
+		t.Fatalf("unscoped project_recall failed: err=%v res=%+v", err, resAll)
+	}
+	var allOut project.RecallResult
+	if err := json.Unmarshal([]byte(extractText(resAll)), &allOut); err != nil {
+		t.Fatalf("unmarshal unscoped recall: %v", err)
+	}
+	if allOut.Project != "*" || len(allOut.CanonicalState) != 2 {
+		t.Fatalf("expected 2 cross-project hits, got %+v", allOut)
+	}
+
+	// Scoped principal allowed ONLY on public-proj calling project_recall(project="*")
+	// MUST NOT receive hits from secret-proj.
+	scopedCtx := mcpauth.WithPrincipal(ctx, &mcpauth.Principal{
+		Subject:           "scoped-agent",
+		NamespaceScoped:   true,
+		AllowedNamespaces: []string{"public-proj"},
+	})
+	resScoped, err := srv.handleProjectRecall(scopedCtx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "project_recall",
+			Arguments: map[string]any{
+				"project": "*",
+				"query":   "quantum",
+				"sources": []any{"state"},
+			},
+		},
+	})
+	if err != nil || resScoped.IsError {
+		t.Fatalf("scoped project_recall failed: err=%v res=%+v", err, resScoped)
+	}
+	var scopedOut project.RecallResult
+	if err := json.Unmarshal([]byte(extractText(resScoped)), &scopedOut); err != nil {
+		t.Fatalf("unmarshal scoped recall: %v", err)
+	}
+	if len(scopedOut.CanonicalState) != 1 || scopedOut.CanonicalState[0].Project != "public-proj" {
+		t.Fatalf("scoped cross-project recall leaked unauthorized project: %+v", scopedOut.CanonicalState)
+	}
+}

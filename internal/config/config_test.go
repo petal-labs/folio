@@ -186,3 +186,156 @@ func TestLoadEmptyYAMLFileUsesDefaults(t *testing.T) {
 		t.Fatalf("expected default listen addr, got %q", cfg.ListenAddr())
 	}
 }
+
+func TestListAndRevokeStaticTokenEntry(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	_, hash1, err := GenerateToken(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hash2, err := GenerateToken(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveStaticTokenEntry(cfgPath, mcpauth.StaticTokenEntry{
+		Name:        "claude-code",
+		TokenSHA256: hash1,
+		Namespaces:  []string{"folio"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveStaticTokenEntry(cfgPath, mcpauth.StaticTokenEntry{
+		Name:        "codex",
+		TokenSHA256: hash2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, entries, err := ListStaticTokenEntries(cfgPath)
+	if err != nil {
+		t.Fatalf("ListStaticTokenEntries failed: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(entries))
+	}
+
+	if _, err := RevokeStaticTokenEntry(cfgPath, "CLAUDE-CODE"); err != nil {
+		t.Fatalf("RevokeStaticTokenEntry failed: %v", err)
+	}
+	_, entries, err = ListStaticTokenEntries(cfgPath)
+	if err != nil {
+		t.Fatalf("ListStaticTokenEntries after revoke failed: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name != "codex" {
+		t.Fatalf("expected only codex remaining, got %+v", entries)
+	}
+
+	if _, err := RevokeStaticTokenEntry(cfgPath, "nonexistent"); err == nil {
+		t.Fatal("expected error revoking nonexistent token")
+	}
+}
+
+func TestProjectBindingDiscovery(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	nested := filepath.Join(repo, "pkg", "sub")
+	if err := os.MkdirAll(nested, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Create .git marker at repo root and a parent .folio above repo that should NOT leak in.
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, BindingFileName), []byte("parent-project\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// No .folio inside repo -> must stop at .git and return empty.
+	slug, path, err := FindProjectBinding(nested)
+	if err != nil {
+		t.Fatalf("FindProjectBinding failed: %v", err)
+	}
+	if slug != "" || path != "" {
+		t.Fatalf("expected empty binding across .git boundary, got slug=%q path=%q", slug, path)
+	}
+
+	// Write YAML binding at repo root via WriteProjectBinding.
+	written, err := WriteProjectBinding(repo, "tahiti")
+	if err != nil {
+		t.Fatalf("WriteProjectBinding failed: %v", err)
+	}
+	slug, path, err = FindProjectBinding(nested)
+	if err != nil {
+		t.Fatalf("FindProjectBinding failed: %v", err)
+	}
+	if slug != "tahiti" || path != written {
+		t.Fatalf("expected slug=tahiti path=%q, got slug=%q path=%q", written, slug, path)
+	}
+
+	// Plain-text binding with comments should also parse cleanly.
+	plainDir := t.TempDir()
+	plainPath := filepath.Join(plainDir, BindingFileName)
+	if err := os.WriteFile(plainPath, []byte("# repo binding\n\nmy-project\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseProjectBinding(plainPath)
+	if err != nil || got != "my-project" {
+		t.Fatalf("expected my-project, got %q (err=%v)", got, err)
+	}
+}
+
+func TestBackupSQLite(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.Cortex.DataDir = dataDir
+
+	// Open Cortex once so cortex.db is initialized with schema + WAL mode.
+	client, err := cfg.OpenCortex(t.Context(), true)
+	if err != nil {
+		t.Fatalf("OpenCortex failed: %v", err)
+	}
+	if _, err := client.Context().Set(t.Context(), "test-ns", "k1", map[string]any{"hello": "world"}, nil); err != nil {
+		_ = client.Close()
+		t.Fatalf("Context.Set failed: %v", err)
+	}
+
+	// Take a live backup while Cortex still holds the DB open!
+	outDir := t.TempDir()
+	outPath := filepath.Join(outDir, "cortex.db")
+	backedUp, err := cfg.BackupSQLite(t.Context(), outPath, false)
+	if err != nil {
+		_ = client.Close()
+		t.Fatalf("BackupSQLite failed: %v", err)
+	}
+	if backedUp != outPath {
+		t.Fatalf("expected %q, got %q", outPath, backedUp)
+	}
+	_ = client.Close()
+
+	// Overwrite protection check.
+	if _, err := cfg.BackupSQLite(t.Context(), outPath, false); err == nil {
+		t.Fatal("expected error when backup destination already exists without overwrite")
+	}
+
+	// Verify backed-up DB can be opened by Cortex and contains our data.
+	restoreCfg := DefaultConfig()
+	restoreCfg.Cortex.DataDir = outDir
+	restoredClient, err := restoreCfg.OpenCortex(t.Context(), true)
+	if err != nil {
+		t.Fatalf("OpenCortex on backup failed: %v", err)
+	}
+	defer func() { _ = restoredClient.Close() }()
+
+	res, err := restoredClient.Context().Get(t.Context(), "test-ns", "k1", nil)
+	if err != nil || !res.Exists {
+		t.Fatalf("expected k1 in restored backup, got exists=%v err=%v", res != nil && res.Exists, err)
+	}
+
+	// PostgreSQL config should return a helpful error.
+	pgCfg := DefaultConfig()
+	pgCfg.Cortex.DatabaseURL = "postgres://localhost/folio"
+	if _, err := pgCfg.BackupSQLite(t.Context(), filepath.Join(t.TempDir(), "pg.db"), true); err == nil {
+		t.Fatal("expected error when backing up PostgreSQL config")
+	}
+}

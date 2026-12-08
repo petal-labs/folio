@@ -174,10 +174,9 @@ func (s *Server) registerTools() {
 	// 4. project_recall
 	s.mcp.AddTool(
 		mcp.NewTool("project_recall",
-			mcp.WithDescription("Search across a project's canonical state (decisions, tasks, facts), long-form notes, cross-agent activity log, and entities in a single call. Authoritative canonical state is returned separately from historical notes and logs."),
+			mcp.WithDescription("Search across a project's canonical state (decisions, tasks, facts), long-form notes, cross-agent activity log, and entities in a single call. Pass project=\"*\" or omit project to search across all accessible active projects. Authoritative canonical state is returned separately from historical notes and logs."),
 			mcp.WithString("project",
-				mcp.Required(),
-				mcp.Description("Project slug"),
+				mcp.Description("Project slug, or \"*\" (or omit) to search across all accessible active projects"),
 			),
 			mcp.WithString("query",
 				mcp.Required(),
@@ -405,20 +404,21 @@ func (s *Server) handleProjectUpdate(ctx context.Context, req mcp.CallToolReques
 }
 
 func (s *Server) handleProjectRecall(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	slug, err := req.RequireString("project")
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	if err := s.authorizeProject(ctx, slug); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
 	query, err := req.RequireString("query")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
 	args := req.GetArguments()
+	slug, err := optString(args, "project", "*")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		slug = "*"
+	}
+
 	limit, err := optInt(args, "limit", project.DefaultRecallLimit)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -429,6 +429,32 @@ func (s *Server) handleProjectRecall(ctx context.Context, req mcp.CallToolReques
 	}
 	includeHistory, err := optBool(args, "include_history", false)
 	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	if slug == "*" {
+		var allowFn func(string, string) bool
+		if principal, ok := mcpauth.PrincipalFromContext(ctx); ok && principal.NamespaceScoped {
+			allowFn = func(pSlug, ns string) bool {
+				return principalAllowsProject(principal, pSlug, ns)
+			}
+		}
+		res, err := s.engine.SearchAll(ctx, query, &project.SearchAllOpts{
+			RecallOpts: project.RecallOpts{
+				Limit:          limit,
+				Sources:        sources,
+				IncludeHistory: includeHistory,
+			},
+			Status:          "active",
+			AllowedProjects: allowFn,
+		})
+		if err != nil {
+			return s.toolError("project_recall", err), nil
+		}
+		return jsonToolResult(res)
+	}
+
+	if err := s.authorizeProject(ctx, slug); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 

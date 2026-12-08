@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -45,6 +46,7 @@ func newRootCmd() *cobra.Command {
 	root.AddCommand(
 		newServeCmd(&configPath),
 		newInitCmd(&configPath),
+		newBindCmd(&configPath),
 		newListCmd(&configPath),
 		newBriefCmd(&configPath),
 		newLogCmd(&configPath),
@@ -52,8 +54,14 @@ func newRootCmd() *cobra.Command {
 		newHistoryCmd(&configPath),
 		newUpdateCmd(&configPath),
 		newRecallCmd(&configPath),
+		newSearchCmd(&configPath),
 		newForgetCmd(&configPath),
 		newRenameCmd(&configPath),
+		newArchiveCmd(&configPath),
+		newUnarchiveCmd(&configPath),
+		newDeleteCmd(&configPath),
+		newBackupCmd(&configPath),
+		newIngestCmd(&configPath),
 		newExportCmd(&configPath),
 		newTokenCmd(&configPath),
 		newTokenHashCmd(),
@@ -279,7 +287,7 @@ func newInitCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Created project %q (name: %s, namespace: %s)\n", meta.Slug, meta.Name, meta.Namespace)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Created project %q (name: %s, namespace: %s)\n", meta.Slug, meta.Name, meta.Namespace)
 			return nil
 		},
 	}
@@ -309,21 +317,22 @@ func newListCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			out := cmd.OutOrStdout()
 			if asJSON {
-				return printJSON(projects)
+				return writeJSON(out, projects)
 			}
 			if len(projects) == 0 {
-				fmt.Println("No projects yet. Create one with `folio init <slug>` or via `project_update`.")
+				_, _ = fmt.Fprintln(out, "No projects yet. Create one with `folio init <slug>` or via `project_update`.")
 				return nil
 			}
-			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "SLUG\tNAME\tSTATUS\tUPDATED\tBY\tGOAL")
+			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			_, _ = fmt.Fprintln(tw, "SLUG\tNAME\tSTATUS\tUPDATED\tBY\tGOAL")
 			for _, p := range projects {
 				goal := p.Goal
 				if len(goal) > 60 {
 					goal = goal[:57] + "..."
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
 					p.Slug, p.Name, p.Status, p.UpdatedAt.UTC().Format("2006-01-02 15:04Z"), p.UpdatedBy, goal)
 			}
 			return tw.Flush()
@@ -341,17 +350,21 @@ func newBriefCmd(configPath *string) *cobra.Command {
 		asJSON      bool
 	)
 	cmd := &cobra.Command{
-		Use:   "brief <slug>",
+		Use:   "brief [slug]",
 		Short: "Print a project's live brief",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			slug, err := resolveSingleSlugArg(args)
+			if err != nil {
+				return err
+			}
 			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
 			if err != nil {
 				return err
 			}
 			defer closeFn()
 
-			brief, err := engine.Brief(cmd.Context(), args[0], &project.BriefOpts{
+			brief, err := engine.Brief(cmd.Context(), slug, &project.BriefOpts{
 				RecentLimit:      recentLimit,
 				IncludeDoneTasks: includeDone,
 				IncludeEntities:  true,
@@ -359,10 +372,11 @@ func newBriefCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			out := cmd.OutOrStdout()
 			if asJSON {
-				return printJSON(brief)
+				return writeJSON(out, brief)
 			}
-			fmt.Print(brief.Markdown)
+			_, _ = fmt.Fprint(out, brief.Markdown)
 			return nil
 		},
 	}
@@ -375,30 +389,35 @@ func newBriefCmd(configPath *string) *cobra.Command {
 func newLogCmd(configPath *string) *cobra.Command {
 	var limit int
 	cmd := &cobra.Command{
-		Use:   "log <slug>",
+		Use:   "log [slug]",
 		Short: "Show recent cross-agent activity for a project",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			slug, err := resolveSingleSlugArg(args)
+			if err != nil {
+				return err
+			}
 			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
 			if err != nil {
 				return err
 			}
 			defer closeFn()
 
-			entries, summary, err := engine.Log(cmd.Context(), args[0], limit)
+			entries, summary, err := engine.Log(cmd.Context(), slug, limit)
 			if err != nil {
 				return err
 			}
+			out := cmd.OutOrStdout()
 			if summary != "" {
-				fmt.Println("Earlier summary:", summary)
-				fmt.Println("---")
+				_, _ = fmt.Fprintln(out, "Earlier summary:", summary)
+				_, _ = fmt.Fprintln(out, "---")
 			}
 			if len(entries) == 0 {
-				fmt.Println("No activity logged yet.")
+				_, _ = fmt.Fprintln(out, "No activity logged yet.")
 				return nil
 			}
 			for _, e := range entries {
-				fmt.Printf("%s  [%s]  %s\n", e.Timestamp.UTC().Format("2006-01-02 15:04Z"), e.Agent, e.Content)
+				_, _ = fmt.Fprintf(out, "%s  [%s]  %s\n", e.Timestamp.UTC().Format("2006-01-02 15:04Z"), e.Agent, e.Content)
 			}
 			return nil
 		},
@@ -410,31 +429,36 @@ func newLogCmd(configPath *string) *cobra.Command {
 func newNotesCmd(configPath *string) *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
-		Use:   "notes <slug>",
+		Use:   "notes [slug]",
 		Short: "List stored notes for a project",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			slug, err := resolveSingleSlugArg(args)
+			if err != nil {
+				return err
+			}
 			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
 			if err != nil {
 				return err
 			}
 			defer closeFn()
 
-			notes, err := engine.ListNotes(cmd.Context(), args[0])
+			notes, err := engine.ListNotes(cmd.Context(), slug)
 			if err != nil {
 				return err
 			}
+			out := cmd.OutOrStdout()
 			if asJSON {
-				return printJSON(notes)
+				return writeJSON(out, notes)
 			}
 			if len(notes) == 0 {
-				fmt.Println("No notes stored yet.")
+				_, _ = fmt.Fprintln(out, "No notes stored yet.")
 				return nil
 			}
-			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "KEY\tVERSION\tUPDATED\tBY\tTITLE")
+			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			_, _ = fmt.Fprintln(tw, "KEY\tVERSION\tUPDATED\tBY\tTITLE")
 			for _, n := range notes {
-				fmt.Fprintf(tw, "%s\tv%d\t%s\t%s\t%s\n",
+				_, _ = fmt.Fprintf(tw, "%s\tv%d\t%s\t%s\t%s\n",
 					n.Key, n.Version, n.UpdatedAt.UTC().Format("2006-01-02 15:04Z"), n.Agent, n.Title)
 			}
 			return tw.Flush()
@@ -450,34 +474,58 @@ func newHistoryCmd(configPath *string) *cobra.Command {
 		asJSON bool
 	)
 	cmd := &cobra.Command{
-		Use:   "history <slug> <kind> [key]",
+		Use:   "history [slug] <kind> [key]",
 		Short: "View version history for a goal, decision, task, fact, or note",
-		Args:  cobra.RangeArgs(2, 3),
+		Args:  cobra.RangeArgs(1, 3),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var slug, kind, key string
+			var err error
+			switch len(args) {
+			case 1:
+				slug, err = resolveSlugOrBound("")
+				if err != nil {
+					return err
+				}
+				kind = args[0]
+			case 2:
+				if isHistoryKind(args[0]) && !isHistoryKind(args[1]) {
+					slug, err = resolveSlugOrBound("")
+					if err != nil {
+						return err
+					}
+					kind = args[0]
+					key = args[1]
+				} else {
+					slug = args[0]
+					kind = args[1]
+				}
+			case 3:
+				slug = args[0]
+				kind = args[1]
+				key = args[2]
+			}
+
 			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
 			if err != nil {
 				return err
 			}
 			defer closeFn()
 
-			key := ""
-			if len(args) == 3 {
-				key = args[2]
-			}
-			entries, err := engine.History(cmd.Context(), args[0], project.UpdateKind(args[1]), key, limit)
+			entries, err := engine.History(cmd.Context(), slug, project.UpdateKind(kind), key, limit)
 			if err != nil {
 				return err
 			}
+			out := cmd.OutOrStdout()
 			if asJSON {
-				return printJSON(entries)
+				return writeJSON(out, entries)
 			}
 			if len(entries) == 0 {
-				fmt.Println("No version history found.")
+				_, _ = fmt.Fprintln(out, "No version history found.")
 				return nil
 			}
 			for _, h := range entries {
 				valJSON, _ := json.Marshal(h.Value)
-				fmt.Printf("v%d  %s  [%s]  (%s)  %s\n",
+				_, _ = fmt.Fprintf(out, "v%d  %s  [%s]  (%s)  %s\n",
 					h.Version, h.UpdatedAt.UTC().Format("2006-01-02 15:04Z"), h.Agent, h.Operation, string(valJSON))
 			}
 			return nil
@@ -501,10 +549,23 @@ func newUpdateCmd(configPath *string) *cobra.Command {
 		agent     string
 	)
 	cmd := &cobra.Command{
-		Use:   "update <slug> <content>",
+		Use:   "update [slug] <content>",
 		Short: "Record a goal, decision, task, fact, note, or handoff from the CLI",
-		Args:  cobra.ExactArgs(2),
+		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var slug, content string
+			var err error
+			if len(args) == 1 {
+				slug, err = resolveSlugOrBound("")
+				if err != nil {
+					return err
+				}
+				content = args[0]
+			} else {
+				slug = args[0]
+				content = args[1]
+			}
+
 			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
 			if err != nil {
 				return err
@@ -518,9 +579,9 @@ func newUpdateCmd(configPath *string) *cobra.Command {
 			}
 
 			res, err := engine.Update(cmd.Context(), project.UpdateInput{
-				Project:   args[0],
+				Project:   slug,
 				Kind:      project.UpdateKind(kind),
-				Content:   args[1],
+				Content:   content,
 				Key:       key,
 				Rationale: rationale,
 				Status:    status,
@@ -533,7 +594,7 @@ func newUpdateCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return printJSON(res)
+			return writeJSON(cmd.OutOrStdout(), res)
 		},
 	}
 	cmd.Flags().StringVar(&kind, "kind", "note", "Update kind: goal, decision, task, fact, note, handoff")
@@ -555,17 +616,30 @@ func newRecallCmd(configPath *string) *cobra.Command {
 		includeHistory bool
 	)
 	cmd := &cobra.Command{
-		Use:   "recall <slug> <query>",
+		Use:   "recall [slug] <query>",
 		Short: "Search across a project's canonical state, notes, activity, and entities",
-		Args:  cobra.ExactArgs(2),
+		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var slug, query string
+			var err error
+			if len(args) == 1 {
+				slug, err = resolveSlugOrBound("")
+				if err != nil {
+					return err
+				}
+				query = args[0]
+			} else {
+				slug = args[0]
+				query = args[1]
+			}
+
 			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
 			if err != nil {
 				return err
 			}
 			defer closeFn()
 
-			res, err := engine.Recall(cmd.Context(), args[0], args[1], &project.RecallOpts{
+			res, err := engine.Recall(cmd.Context(), slug, query, &project.RecallOpts{
 				Limit:          limit,
 				Sources:        sources,
 				IncludeHistory: includeHistory,
@@ -573,7 +647,7 @@ func newRecallCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return printJSON(res)
+			return writeJSON(cmd.OutOrStdout(), res)
 		},
 	}
 	cmd.Flags().IntVar(&limit, "limit", project.DefaultRecallLimit, "Max results per category")
@@ -589,10 +663,25 @@ func newForgetCmd(configPath *string) *cobra.Command {
 		agent      string
 	)
 	cmd := &cobra.Command{
-		Use:   "forget <slug> <kind> <key>",
-		Short: "Delete a task/fact or supersede a decision",
-		Args:  cobra.ExactArgs(3),
+		Use:   "forget [slug] <kind> <key>",
+		Short: "Delete a task, fact, or note, or supersede a decision",
+		Args:  cobra.RangeArgs(2, 3),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var slug, kind, key string
+			var err error
+			if len(args) == 2 {
+				slug, err = resolveSlugOrBound("")
+				if err != nil {
+					return err
+				}
+				kind = args[0]
+				key = args[1]
+			} else {
+				slug = args[0]
+				kind = args[1]
+				key = args[2]
+			}
+
 			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
 			if err != nil {
 				return err
@@ -600,9 +689,9 @@ func newForgetCmd(configPath *string) *cobra.Command {
 			defer closeFn()
 
 			res, err := engine.Forget(cmd.Context(), project.ForgetInput{
-				Project:    args[0],
-				Kind:       project.UpdateKind(args[1]),
-				Key:        args[2],
+				Project:    slug,
+				Kind:       project.UpdateKind(kind),
+				Key:        key,
 				Reason:     reason,
 				HardDelete: hardDelete,
 				Agent:      agent,
@@ -610,7 +699,7 @@ func newForgetCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("%s %s %q in project %q\n", res.Action, res.Kind, res.Key, res.Project)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s %s %q in project %q\n", res.Action, res.Kind, res.Key, res.Project)
 			return nil
 		},
 	}
@@ -649,7 +738,7 @@ func newRenameCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Renamed project to slug=%q name=%q (underlying Cortex namespace remains %q)\n",
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Renamed project to slug=%q name=%q (underlying Cortex namespace remains %q)\n",
 				meta.Slug, meta.Name, meta.Namespace)
 			return nil
 		},
@@ -662,21 +751,25 @@ func newRenameCmd(configPath *string) *cobra.Command {
 
 func newExportCmd(configPath *string) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "export <slug>",
+		Use:   "export [slug]",
 		Short: "Export a full Markdown snapshot of a project to stdout",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			slug, err := resolveSingleSlugArg(args)
+			if err != nil {
+				return err
+			}
 			_, engine, closeFn, err := openEngine(cmd.Context(), *configPath, true)
 			if err != nil {
 				return err
 			}
 			defer closeFn()
 
-			md, err := engine.ExportMarkdown(cmd.Context(), args[0])
+			md, err := engine.ExportMarkdown(cmd.Context(), slug)
 			if err != nil {
 				return err
 			}
-			fmt.Print(md)
+			_, _ = fmt.Fprint(cmd.OutOrStdout(), md)
 			return nil
 		},
 	}
@@ -686,7 +779,7 @@ func newExportCmd(configPath *string) *cobra.Command {
 func newTokenCmd(configPath *string) *cobra.Command {
 	tokenCmd := &cobra.Command{
 		Use:   "token",
-		Short: "Generate and hash static Bearer tokens",
+		Short: "Create, list, revoke, and hash static Bearer tokens",
 	}
 
 	var (
@@ -711,7 +804,7 @@ func newTokenCmd(configPath *string) *cobra.Command {
 
   # Print only the raw token for shell scripting
   export FOLIO_AUTH_TOKEN=$(folio token create --raw)`,
-		RunE: func(_ *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			raw, hash, err := config.GenerateToken(numBytes)
 			if err != nil {
 				return err
@@ -724,6 +817,7 @@ func newTokenCmd(configPath *string) *cobra.Command {
 				}
 			}
 
+			out := cmd.OutOrStdout()
 			label := strings.TrimSpace(name)
 			if save {
 				if label == "" {
@@ -738,40 +832,40 @@ func newTokenCmd(configPath *string) *cobra.Command {
 					return err
 				}
 				if rawOnly {
-					fmt.Fprintf(os.Stderr, "Saved hashed token entry %q to %s\n", label, savedPath)
-					fmt.Println(raw)
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Saved hashed token entry %q to %s\n", label, savedPath)
+					_, _ = fmt.Fprintln(out, raw)
 					return nil
 				}
-				fmt.Printf("Saved hashed token entry %q to %s (raw token is NOT stored on disk).\n\n", label, savedPath)
-				fmt.Printf("Token (save this now — it will not be shown again):\n  %s\n\n", raw)
-				fmt.Printf("SHA-256:\n  %s\n", hash)
+				_, _ = fmt.Fprintf(out, "Saved hashed token entry %q to %s (raw token is NOT stored on disk).\n\n", label, savedPath)
+				_, _ = fmt.Fprintf(out, "Token (save this now — it will not be shown again):\n  %s\n\n", raw)
+				_, _ = fmt.Fprintf(out, "SHA-256:\n  %s\n", hash)
 				if len(cleanProjects) > 0 {
-					fmt.Printf("\nAllowed projects:\n  %s\n", strings.Join(cleanProjects, ", "))
+					_, _ = fmt.Fprintf(out, "\nAllowed projects:\n  %s\n", strings.Join(cleanProjects, ", "))
 				}
-				fmt.Printf("\nNote: If `folio serve` is already running, send SIGHUP to reload tokens (e.g., `kill -HUP $(pgrep folio)`) or restart `folio serve`.\n")
+				_, _ = fmt.Fprintf(out, "\nNote: If `folio serve` is already running, send SIGHUP to reload tokens (e.g., `kill -HUP $(pgrep folio)`) or restart `folio serve`.\n")
 				return nil
 			}
 
 			if rawOnly {
-				fmt.Println(raw)
+				_, _ = fmt.Fprintln(out, raw)
 				return nil
 			}
 
 			if label == "" {
 				label = "my-agent"
 			}
-			fmt.Printf("Token (save this now — it will not be shown again):\n  %s\n\n", raw)
-			fmt.Printf("SHA-256:\n  %s\n\n", hash)
-			fmt.Printf("Option 1 — Single-token env var:\n  export FOLIO_AUTH_TOKEN=%q\n\n", raw)
-			fmt.Printf("Option 2 — Named entry in ~/.folio/config.yaml (or re-run with --name %s --save):\n", label)
-			fmt.Printf("  - name: %s\n", label)
-			fmt.Printf("    token_sha256: %q\n", hash)
+			_, _ = fmt.Fprintf(out, "Token (save this now — it will not be shown again):\n  %s\n\n", raw)
+			_, _ = fmt.Fprintf(out, "SHA-256:\n  %s\n\n", hash)
+			_, _ = fmt.Fprintf(out, "Option 1 — Single-token env var:\n  export FOLIO_AUTH_TOKEN=%q\n\n", raw)
+			_, _ = fmt.Fprintf(out, "Option 2 — Named entry in ~/.folio/config.yaml (or re-run with --name %s --save):\n", label)
+			_, _ = fmt.Fprintf(out, "  - name: %s\n", label)
+			_, _ = fmt.Fprintf(out, "    token_sha256: %q\n", hash)
 			if len(cleanProjects) > 0 {
 				quoted := make([]string, len(cleanProjects))
 				for i, p := range cleanProjects {
 					quoted[i] = fmt.Sprintf("%q", p)
 				}
-				fmt.Printf("    namespaces: [%s]\n", strings.Join(quoted, ", "))
+				_, _ = fmt.Fprintf(out, "    namespaces: [%s]\n", strings.Join(quoted, ", "))
 			}
 			return nil
 		},
@@ -783,16 +877,97 @@ func newTokenCmd(configPath *string) *cobra.Command {
 	createCmd.Flags().BoolVar(&save, "save", false, "Save the SHA-256 entry directly to the Folio config file (never writes the raw token)")
 	createCmd.Flags().BoolVar(&rawOnly, "raw", false, "Print only the raw token to stdout")
 
+	var listJSON bool
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List configured static Bearer token entries (without revealing secrets)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfgPath, entries, err := config.ListStaticTokenEntries(*configPath)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if listJSON {
+				type tokenInfo struct {
+					Name       string   `json:"name"`
+					Source     string   `json:"source"`
+					HashPrefix string   `json:"hash_prefix,omitempty"`
+					Projects   []string `json:"projects"`
+				}
+				items := make([]tokenInfo, 0, len(entries))
+				for _, e := range entries {
+					info := tokenInfo{
+						Name:     e.Name,
+						Projects: e.Namespaces,
+					}
+					if e.TokenSHA256 != "" {
+						info.Source = "sha256"
+						prefix := e.TokenSHA256
+						if len(prefix) > 12 {
+							prefix = prefix[:12] + "..."
+						}
+						info.HashPrefix = prefix
+					} else if e.TokenEnv != "" {
+						info.Source = "env:" + e.TokenEnv
+					}
+					items = append(items, info)
+				}
+				return writeJSON(out, items)
+			}
+			if len(entries) == 0 {
+				_, _ = fmt.Fprintf(out, "No static token entries configured in %s.\n", cfgPath)
+				return nil
+			}
+			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			_, _ = fmt.Fprintln(tw, "NAME\tSOURCE\tPROJECTS")
+			for _, e := range entries {
+				source := "-"
+				if e.TokenSHA256 != "" {
+					prefix := e.TokenSHA256
+					if len(prefix) > 12 {
+						prefix = prefix[:12] + "..."
+					}
+					source = "sha256:" + prefix
+				} else if e.TokenEnv != "" {
+					source = "env:" + e.TokenEnv
+				}
+				scope := "*"
+				if len(e.Namespaces) > 0 {
+					scope = strings.Join(e.Namespaces, ",")
+				}
+				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", e.Name, source, scope)
+			}
+			return tw.Flush()
+		},
+	}
+	listCmd.Flags().BoolVar(&listJSON, "json", false, "Output JSON")
+
+	revokeCmd := &cobra.Command{
+		Use:   "revoke <name>",
+		Short: "Remove a named static Bearer token entry from Folio's config file",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			savedPath, err := config.RevokeStaticTokenEntry(*configPath, args[0])
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			_, _ = fmt.Fprintf(out, "Revoked token entry %q from %s.\n", args[0], savedPath)
+			_, _ = fmt.Fprintln(out, "Note: If `folio serve` is already running, send SIGHUP to reload tokens (e.g., `kill -HUP $(pgrep folio)`) or restart `folio serve`.")
+			return nil
+		},
+	}
+
 	hashCmd := &cobra.Command{
 		Use:   "hash <raw-token>",
 		Short: "Compute the SHA-256 hex digest for auth.tokens.entries[].token_sha256",
 		Args:  cobra.ExactArgs(1),
-		Run: func(_ *cobra.Command, args []string) {
-			fmt.Println(mcpauth.HashToken(args[0]))
+		Run: func(cmd *cobra.Command, args []string) {
+			_, _ = fmt.Fprintln(cmd.OutOrStdout(), mcpauth.HashToken(args[0]))
 		},
 	}
 
-	tokenCmd.AddCommand(createCmd, hashCmd)
+	tokenCmd.AddCommand(createCmd, listCmd, revokeCmd, hashCmd)
 	return tokenCmd
 }
 
@@ -802,19 +977,19 @@ func newTokenHashCmd() *cobra.Command {
 		Short:  "Compute the SHA-256 hex digest for auth.tokens.entries[].token_sha256",
 		Hidden: true,
 		Args:   cobra.ExactArgs(1),
-		Run: func(_ *cobra.Command, args []string) {
-			fmt.Println(mcpauth.HashToken(args[0]))
+		Run: func(cmd *cobra.Command, args []string) {
+			_, _ = fmt.Fprintln(cmd.OutOrStdout(), mcpauth.HashToken(args[0]))
 		},
 	}
 }
 
-func printJSON(v any) error {
+func writeJSON(w io.Writer, v any) error {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	fmt.Println(string(b))
-	return nil
+	_, err = fmt.Fprintln(w, string(b))
+	return err
 }
 
 func describeAuth(authenticator *mcpauth.CompositeAuthenticator, active bool) string {

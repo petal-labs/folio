@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -694,5 +696,191 @@ func TestVersionHistoryAndRecallWithHistory(t *testing.T) {
 	}
 	if len(recall.CanonicalState[0].History) < 2 {
 		t.Fatalf("expected >=2 history entries attached to canonical hit, got %+v", recall.CanonicalState[0].History)
+	}
+}
+
+func TestProjectLifecycleArchiveUnarchiveAndDelete(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	if _, err := eng.Init(ctx, InitInput{Slug: "temp-proj", Name: "Temp", Goal: "Test lifecycle", Agent: "cli"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Update(ctx, UpdateInput{Project: "temp-proj", Kind: KindDecision, Key: "d1", Content: "Use Go", Agent: "cli"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Update(ctx, UpdateInput{Project: "temp-proj", Kind: KindNote, Key: "n1", Content: "Some note body", Agent: "cli"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Archive hides from default active list and appears under archived.
+	archived, err := eng.SetStatus(ctx, "temp-proj", StatusArchived, "cli")
+	if err != nil || archived.Status != StatusArchived {
+		t.Fatalf("SetStatus(archived) failed: err=%v meta=%+v", err, archived)
+	}
+	activeList, err := eng.List(ctx, &ListOpts{Status: "active"})
+	if err != nil || len(activeList) != 0 {
+		t.Fatalf("expected 0 active projects, got err=%v list=%+v", err, activeList)
+	}
+	archList, err := eng.List(ctx, &ListOpts{Status: "archived"})
+	if err != nil || len(archList) != 1 {
+		t.Fatalf("expected 1 archived project, got err=%v list=%+v", err, archList)
+	}
+
+	// Unarchive restores to active.
+	restored, err := eng.SetStatus(ctx, "temp-proj", StatusActive, "cli")
+	if err != nil || restored.Status != StatusActive {
+		t.Fatalf("SetStatus(active) failed: err=%v meta=%+v", err, restored)
+	}
+
+	// DeleteProject removes registry, context keys, collections, and threads.
+	delRes, err := eng.DeleteProject(ctx, "temp-proj")
+	if err != nil {
+		t.Fatalf("DeleteProject failed: %v", err)
+	}
+	if delRes.ContextKeysDeleted == 0 || delRes.CollectionsDeleted == 0 || delRes.ThreadsCleared == 0 {
+		t.Fatalf("expected non-zero deletions across stores, got %+v", delRes)
+	}
+	if _, err := eng.Resolve(ctx, "temp-proj"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+}
+
+func TestIngestFilesIdempotentAndRecursive(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	docsDir := t.TempDir()
+	subDir := filepath.Join(docsDir, "adr")
+	hiddenDir := filepath.Join(docsDir, ".git")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(hiddenDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	adrPath := filepath.Join(subDir, "001-storage.md")
+	if err := os.WriteFile(adrPath, []byte("# Storage ADR\n\nWe use SQLite with WAL mode for local Folio storage.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docsDir, "README.md"), []byte("# Overview\n\nTop-level architecture.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docsDir, "ignored.log"), []byte("not markdown"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hiddenDir, "secret.md"), []byte("# Hidden\n\nShould not be ingested.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First recursive ingest with *.md pattern: ingests 2 files (skips .log and .git).
+	sum1, err := eng.IngestFiles(ctx, IngestInput{
+		Project:   "docs-proj",
+		Path:      docsDir,
+		Patterns:  []string{"*.md"},
+		Recursive: true,
+		Agent:     "cli",
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles #1 failed: %v", err)
+	}
+	if sum1.Ingested != 2 || sum1.Updated != 0 || sum1.Skipped != 0 || sum1.Failed != 0 {
+		t.Fatalf("unexpected first ingest summary: %+v", sum1)
+	}
+
+	// Second run with unchanged files -> 100% idempotent skip.
+	sum2, err := eng.IngestFiles(ctx, IngestInput{
+		Project:   "docs-proj",
+		Path:      docsDir,
+		Patterns:  []string{"*.md"},
+		Recursive: true,
+		Agent:     "cli",
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles #2 failed: %v", err)
+	}
+	if sum2.Ingested != 0 || sum2.Updated != 0 || sum2.Skipped != 2 {
+		t.Fatalf("expected 2 skipped on unchanged re-ingest, got %+v", sum2)
+	}
+
+	// Modify one file -> updates in place, skips the other.
+	if err := os.WriteFile(adrPath, []byte("# Storage ADR v2\n\nSwitched to pgvector for hosted clusters.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum3, err := eng.IngestFiles(ctx, IngestInput{
+		Project:   "docs-proj",
+		Path:      docsDir,
+		Patterns:  []string{"*.md"},
+		Recursive: true,
+		Agent:     "cli",
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles #3 failed: %v", err)
+	}
+	if sum3.Updated != 1 || sum3.Skipped != 1 {
+		t.Fatalf("expected 1 updated and 1 skipped, got %+v", sum3)
+	}
+
+	// Recall finds updated content in zero-embedding mode.
+	rec, err := eng.Recall(ctx, "docs-proj", "pgvector", &RecallOpts{Sources: []string{"notes"}})
+	if err != nil || len(rec.Notes) != 1 {
+		t.Fatalf("expected 1 recalled note for pgvector, got err=%v res=%+v", err, rec)
+	}
+}
+
+func TestSearchAllAcrossProjectsAndAccessFilter(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	if _, err := eng.Update(ctx, UpdateInput{
+		Project: "alpha",
+		Kind:    KindDecision,
+		Key:     "auth-mode",
+		Content: "Use Bearer SHA-256 tokens for MCP authentication.",
+		Agent:   "claude-code",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Update(ctx, UpdateInput{
+		Project: "beta",
+		Kind:    KindFact,
+		Key:     "token-format",
+		Content: "Bearer tokens start with the folio_ prefix.",
+		Agent:   "codex",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unscoped SearchAll finds hits from both projects tagged with their project slug.
+	all, err := eng.SearchAll(ctx, "Bearer", &SearchAllOpts{
+		RecallOpts: RecallOpts{Sources: []string{"state"}},
+	})
+	if err != nil {
+		t.Fatalf("SearchAll failed: %v", err)
+	}
+	if all.Project != "*" || len(all.CanonicalState) != 2 {
+		t.Fatalf("expected 2 cross-project hits, got %+v", all)
+	}
+	seen := map[string]bool{}
+	for _, h := range all.CanonicalState {
+		seen[h.Project] = true
+	}
+	if !seen["alpha"] || !seen["beta"] {
+		t.Fatalf("expected hits tagged with alpha and beta, got %+v", seen)
+	}
+
+	// Scoped AllowedProjects filter excludes beta.
+	scoped, err := eng.SearchAll(ctx, "Bearer", &SearchAllOpts{
+		RecallOpts: RecallOpts{Sources: []string{"state"}},
+		AllowedProjects: func(slug, _ string) bool {
+			return slug == "alpha"
+		},
+	})
+	if err != nil {
+		t.Fatalf("scoped SearchAll failed: %v", err)
+	}
+	if len(scoped.CanonicalState) != 1 || scoped.CanonicalState[0].Project != "alpha" {
+		t.Fatalf("expected only alpha hit under scope filter, got %+v", scoped.CanonicalState)
 	}
 }

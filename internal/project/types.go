@@ -186,6 +186,7 @@ type ActivityEntry struct {
 
 // EntitySummary is a compact entity entry included in project briefs.
 type EntitySummary struct {
+	Project      string `json:"project,omitempty"`
 	Name         string `json:"name"`
 	Type         string `json:"type"`
 	Summary      string `json:"summary,omitempty"`
@@ -254,8 +255,16 @@ type RecallOpts struct {
 	IncludeHistory bool
 }
 
+// SearchAllOpts configures Engine.SearchAll across multiple projects.
+type SearchAllOpts struct {
+	RecallOpts
+	Status          string                            // active (default), archived, all
+	AllowedProjects func(slug, namespace string) bool // optional access filter (nil allows all)
+}
+
 // CanonicalHit is an authoritative match from canonical Context state.
 type CanonicalHit struct {
+	Project   string         `json:"project,omitempty"`
 	Kind      string         `json:"kind"` // decision, task, fact
 	Key       string         `json:"key"`
 	Content   string         `json:"content"`
@@ -271,6 +280,7 @@ type CanonicalHit struct {
 
 // NoteHit is a supporting match from the project's Knowledge store.
 type NoteHit struct {
+	Project       string  `json:"project,omitempty"`
 	DocumentID    string  `json:"document_id"`
 	DocumentTitle string  `json:"document_title,omitempty"`
 	Source        string  `json:"source,omitempty"`
@@ -281,6 +291,7 @@ type NoteHit struct {
 
 // ActivityHit is a match from conversation history / _project_log.
 type ActivityHit struct {
+	Project   string    `json:"project,omitempty"`
 	ThreadID  string    `json:"thread_id"`
 	Timestamp time.Time `json:"timestamp"`
 	Agent     string    `json:"agent,omitempty"`
@@ -291,18 +302,19 @@ type ActivityHit struct {
 
 // RecallResult separates authoritative canonical state from supporting notes and logs.
 type RecallResult struct {
-	Project        string          `json:"project"`
-	Query          string          `json:"query"`
-	CanonicalState []CanonicalHit  `json:"canonical_state"`
-	Notes          []NoteHit       `json:"notes"`
-	Activity       []ActivityHit   `json:"activity"`
-	Entities       []EntitySummary `json:"entities"`
+	Project          string          `json:"project"`
+	SearchedProjects []string        `json:"searched_projects,omitempty"`
+	Query            string          `json:"query"`
+	CanonicalState   []CanonicalHit  `json:"canonical_state"`
+	Notes            []NoteHit       `json:"notes"`
+	Activity         []ActivityHit   `json:"activity"`
+	Entities         []EntitySummary `json:"entities"`
 }
 
 // ForgetInput describes a project_forget call.
 type ForgetInput struct {
 	Project    string
-	Kind       UpdateKind // decision, task, fact
+	Kind       UpdateKind // decision, task, fact, note
 	Key        string
 	Reason     string
 	HardDelete bool
@@ -316,6 +328,44 @@ type ForgetResult struct {
 	Key     string     `json:"key"`
 	Action  string     `json:"action"` // deleted | superseded
 	Agent   string     `json:"agent"`
+}
+
+// DeleteResult summarizes what Engine.DeleteProject removed.
+type DeleteResult struct {
+	Project            string `json:"project"`
+	Namespace          string `json:"namespace"`
+	ContextKeysDeleted int    `json:"context_keys_deleted"`
+	CollectionsDeleted int    `json:"collections_deleted"`
+	ThreadsCleared     int    `json:"threads_cleared"`
+	EntitiesDeleted    int    `json:"entities_deleted"`
+}
+
+// IngestInput configures bulk file/directory ingestion into a project's notes store.
+type IngestInput struct {
+	Project   string
+	Path      string
+	Patterns  []string // glob patterns against file basenames (e.g., "*.md", "*.txt")
+	Recursive bool
+	Agent     string
+}
+
+// IngestItem records the outcome for a single ingested file.
+type IngestItem struct {
+	Path       string `json:"path"`
+	Key        string `json:"key,omitempty"`
+	DocumentID string `json:"document_id,omitempty"`
+	Status     string `json:"status"` // ingested | updated | skipped | failed
+	Reason     string `json:"reason,omitempty"`
+}
+
+// IngestSummary aggregates the result of Engine.IngestFiles.
+type IngestSummary struct {
+	Project  string       `json:"project"`
+	Ingested int          `json:"ingested"`
+	Updated  int          `json:"updated"`
+	Skipped  int          `json:"skipped"`
+	Failed   int          `json:"failed"`
+	Items    []IngestItem `json:"items"`
 }
 
 // ListOpts configures Engine.List.
