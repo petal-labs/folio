@@ -12,9 +12,9 @@ import (
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
-
 	"github.com/petal-labs/cortex/v2/pkg/cortex"
 	"github.com/petal-labs/cortex/v2/pkg/mcpauth"
+
 	"github.com/petal-labs/folio/internal/project"
 )
 

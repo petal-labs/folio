@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "1.25.0"
+
+jobs:
+  build-linux:
+    name: Build Linux
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install cross-compile dependencies
+        if: matrix.goarch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build
+        env:
+          CGO_ENABLED: 1
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          CC: ${{ matrix.goarch == 'arm64' && 'aarch64-linux-gnu-gcc' || 'gcc' }}
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          COMMIT=${GITHUB_SHA::7}
+          DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          go build -tags sqlite_fts5 -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${DATE}" -o folio ./cmd/folio
+
+      - name: Create archive
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          ARCHIVE_NAME="folio_${VERSION}_linux_${{ matrix.goarch }}"
+          mkdir -p "${ARCHIVE_NAME}"
+          cp folio README.md LICENSE config.example.yaml "${ARCHIVE_NAME}/"
+          tar -czvf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.goarch }}
+          path: "*.tar.gz"
+          retention-days: 1
+
+  build-macos:
+    name: Build macOS
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build
+        env:
+          CGO_ENABLED: 1
+          GOOS: darwin
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          COMMIT=${GITHUB_SHA::7}
+          DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          go build -tags sqlite_fts5 -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${DATE}" -o folio ./cmd/folio
+
+      - name: Create archive
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          ARCHIVE_NAME="folio_${VERSION}_darwin_${{ matrix.goarch }}"
+          mkdir -p "${ARCHIVE_NAME}"
+          cp folio README.md LICENSE config.example.yaml "${ARCHIVE_NAME}/"
+          tar -czvf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwin-${{ matrix.goarch }}
+          path: "*.tar.gz"
+          retention-days: 1
+
+  build-windows:
+    name: Build Windows
+    runs-on: windows-latest
+    steps:
+      - name: Configure git line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install SQLite headers
+        shell: powershell
+        run: |
+          $sqliteVersion = "3490100"
+          $sqliteUrl = "https://www.sqlite.org/2025/sqlite-amalgamation-$sqliteVersion.zip"
+          Invoke-WebRequest -Uri $sqliteUrl -OutFile sqlite-amalgamation.zip
+          Expand-Archive -Path sqlite-amalgamation.zip -DestinationPath .
+          echo "CGO_CFLAGS=-I$PWD/sqlite-amalgamation-$sqliteVersion" >> $env:GITHUB_ENV
+
+      - name: Build
+        shell: bash
+        env:
+          CGO_ENABLED: 1
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          COMMIT=${GITHUB_SHA::7}
+          DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          go build -tags sqlite_fts5 -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${DATE}" -o folio.exe ./cmd/folio
+
+      - name: Create archive
+        shell: bash
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          ARCHIVE_NAME="folio_${VERSION}_windows_amd64"
+          mkdir -p "${ARCHIVE_NAME}"
+          cp folio.exe README.md LICENSE config.example.yaml "${ARCHIVE_NAME}/"
+          7z a "${ARCHIVE_NAME}.zip" "${ARCHIVE_NAME}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64
+          path: "folio_*.zip"
+          retention-days: 1
+
+  release:
+    name: Create Release
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Prepare release assets
+        run: |
+          mkdir -p release
+          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" \) -exec cp {} release/ \;
+          cd release
+          sha256sum * > checksums.txt
+          ls -la
+
+      - name: Generate release notes
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          CURRENT_TAG=${GITHUB_REF_NAME}
+
+          echo "## Folio ${CURRENT_TAG#v}" > release_notes.md
+          echo "" >> release_notes.md
+          echo "Portable, cross-LLM Project memory over MCP — built on Cortex." >> release_notes.md
+          echo "" >> release_notes.md
+
+          if [ -n "$PREV_TAG" ]; then
+            echo "### Changes" >> release_notes.md
+            git log --pretty=format:"- %s" ${PREV_TAG}..HEAD | grep -v -E "^- (docs:|test:|ci:|chore:|Merge)" >> release_notes.md || true
+            echo "" >> release_notes.md
+            echo "" >> release_notes.md
+            echo "**Full Changelog**: https://github.com/petal-labs/folio/compare/${PREV_TAG}...${CURRENT_TAG}" >> release_notes.md
+          else
+            echo "Initial release." >> release_notes.md
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=${GITHUB_REF_NAME}
+          PRERELEASE=""
+          if [[ "$TAG" == *"-"* ]]; then
+            PRERELEASE="--prerelease"
+          fi
+
+          gh release create "$TAG" \
+            --title "Folio ${TAG#v}" \
+            --notes-file release_notes.md \
+            $PRERELEASE \
+            release/*

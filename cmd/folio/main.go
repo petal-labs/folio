@@ -11,9 +11,9 @@ import (
 	"syscall"
 	"text/tabwriter"
 
+	"github.com/petal-labs/cortex/v2/pkg/mcpauth"
 	"github.com/spf13/cobra"
 
-	"github.com/petal-labs/cortex/v2/pkg/mcpauth"
 	"github.com/petal-labs/folio/internal/config"
 	"github.com/petal-labs/folio/internal/mcpserver"
 	"github.com/petal-labs/folio/internal/project"
@@ -143,7 +143,7 @@ func newServeCmd(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer client.Close()
+			defer func() { _ = client.Close() }()
 
 			engine, err := project.NewEngine(client, &project.EngineOpts{
 				HasEmbeddings: cfg.HasEmbeddings(),

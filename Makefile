@@ -22,6 +22,9 @@ test-race:
 vet:
 	CGO_ENABLED=1 go vet -tags $(BUILD_TAGS) ./...
 
+lint:
+	CGO_ENABLED=1 golangci-lint run --build-tags=$(BUILD_TAGS) ./...
+
 fmt:
 	gofmt -s -w .
 
