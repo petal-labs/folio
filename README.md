@@ -155,20 +155,9 @@ If you prefer keeping the token out of `opencode.json` (for example in a committ
 
 Restart OpenCode and verify the connection with `opencode mcp list`.
 
-### T3 Code
+### T3 Code (`~/.t3/userdata/settings.json`)
 
 T3 Code lets you configure Folio once and share it across supported providers (Claude, Codex, OpenCode, Antigravity, Grok Build, Kiro).
-
-**Option A — Via Settings UI (stores token in T3 Code's secret store):**
-
-1. Open **Settings → Tools** in T3 Code.
-2. Add a new MCP server:
-   - **Name:** `folio`
-   - **URL:** `http://127.0.0.1:9820/mcp`
-   - **Header:** `Authorization` = `Bearer folio_YOUR_T3CODE_TOKEN` (mark as **Secret** so it is saved in T3 Code's secret store instead of plaintext in `settings.json`).
-3. Start a new thread (or run **Restart agent session** from `Cmd/Ctrl+K`).
-
-**Option B — Via `~/.t3/userdata/settings.json`:**
 
 Export the raw token in your shell profile (`~/.zshrc` / `~/.bashrc`; on macOS and Linux, T3 Code loads login shell variables for the desktop app too):
 
@@ -176,20 +165,30 @@ Export the raw token in your shell profile (`~/.zshrc` / `~/.bashrc`; on macOS a
 export FOLIO_TOKEN_T3CODE="folio_YOUR_T3CODE_TOKEN"
 ```
 
-Then add `folio` under `mcpServers` in `~/.t3/userdata/settings.json`:
+Then add `folio` under `mcpServers` in `~/.t3/userdata/settings.json` (or ask a T3 Code agent in chat to configure the `folio` HTTP MCP server using `FOLIO_TOKEN_T3CODE`):
 
 ```json
 {
   "mcpServers": {
     "folio": {
-      "url": "http://127.0.0.1:9820/mcp",
-      "headers": {
-        "Authorization": "Bearer ${FOLIO_TOKEN_T3CODE}"
+      "enabled": true,
+      "transport": {
+        "type": "http",
+        "url": "http://127.0.0.1:9820/mcp",
+        "headers": [
+          {
+            "name": "Authorization",
+            "value": "Bearer ${FOLIO_TOKEN_T3CODE}",
+            "sensitive": false
+          }
+        ]
       }
     }
   }
 }
 ```
+
+Start a new thread (or run **Restart agent session** from `Cmd/Ctrl+K`) to pick up the change.
 
 > **Note on T3 Code MCP injection:** T3 Code injects its shared `mcpServers` *on top of* each provider's own MCP config (`~/.claude.json`, `~/.codex/config.toml`, `~/.config/opencode/opencode.json`, etc.). To avoid duplicate `folio` entries, configure Folio in **either** T3 Code **or** the individual agents' configs—not both. Configuring it centrally in T3 Code is the fastest setup (updates are attributed to `t3code` unless the model passes `agent` explicitly), while configuring each agent individually preserves distinct per-agent provenance (`claude-code`, `codex`, `opencode`, `antigravity`).
 
