@@ -187,6 +187,9 @@ func TestTUINavigationEmptyStatesAndAdditionalMutations(t *testing.T) {
 	}
 	next, _ = empty.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
 	empty = next.(Model)
+	if empty.tab != tabActivity {
+		t.Fatalf("expected Shift+Tab from tabProjects to wrap to tabActivity, got %v", empty.tab)
+	}
 
 	// Seed a project and test opening from Projects tab via Enter, pinning fact/task, superseding decision, deleting task.
 	if _, err := eng.Update(ctx, project.UpdateInput{Project: "demo", Kind: project.KindDecision, Key: "d1", Content: "Decision one", Agent: "cli"}); err != nil {
