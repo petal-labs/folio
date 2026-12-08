@@ -11,16 +11,17 @@ Folio is a single-binary Go MCP server that turns Cortex namespaces into shared 
 ## Features
 
 - **5 focused MCP tools** — `project_list`, `project_brief`, `project_update`, `project_recall`, and `project_forget` (plus a live `project://{slug}/brief` MCP resource and `load_project` prompt)
-- **Canonical state vs. supporting notes** — decisions, tasks, and pinned facts update in place (with optimistic locking and version history) instead of turning semantic search into a contradictory swamp
-- **Auto-creating projects & O(1) renames** — agents can create projects on first write, and `folio rename` updates a project's slug or display name without migrating underlying Cortex data
+- **Canonical state vs. supporting notes** — decisions, tasks, and pinned facts update in place with optimistic locking, version history (`folio history` / `include_history`), pinned items (`--pinned`), and near-duplicate key hints (`similar_existing_keys`)
+- **Full project lifecycle & repo ergonomics** — auto-creating projects, O(1) `rename`, `archive`/`unarchive`, `delete --confirm`, live WAL-safe SQLite `backup`, repo-local `.folio` bindings (`folio bind`), bulk idempotent `folio ingest`, and cross-project `folio search` / `project_recall(project="*")`
+- **Interactive terminal inspector (`folio tui`)** — browse projects, pin/supersede decisions, cycle task statuses, preview notes, and inspect cross-agent activity in a lightweight Bubble Tea UI
 - **Zero API keys required to start** — local SQLite + FTS5 full-text search works out of the box; optionally configure embeddings, summarization, entity extraction, or PostgreSQL + pgvector
-- **Streamable HTTP, stdio, and SSE** — powered by Cortex's public [`pkg/mcpauth`](https://github.com/petal-labs/cortex) for static Bearer token auth (with per-agent provenance and optional project scoping) and drop-in OAuth 2.1 when needed
+- **Production-ready MCP daemon** — Streamable HTTP (`/mcp`), SSE, and stdio transports via Cortex's [`pkg/mcpauth`](https://github.com/petal-labs/cortex), `/health` & `/ready` probes, `SIGHUP` live token hot-reload, and `launchd`/`systemd` templates in [`contrib/`](./contrib/README.md)
 
 ---
 
 ## Build & Install
 
-Requires Go 1.25+ and CGO enabled (for SQLite + FTS5):
+Download a prebuilt binary for Linux, macOS, or Windows from [GitHub Releases](https://github.com/petal-labs/folio/releases), or build from source (requires Go 1.25+ and CGO for SQLite + FTS5):
 
 ```bash
 git clone https://github.com/petal-labs/folio.git
@@ -213,10 +214,10 @@ You have shared Project memory via the `folio` MCP server.
 | Tool | Purpose |
 |---|---|
 | `project_list` | Discover projects (`slug`, `name`, `goal`, `status`, `updated_at`, `updated_by`) |
-| `project_brief` | Fetch a compact, token-budgeted snapshot (goal, active decisions, open tasks, pinned facts, recent cross-agent log, top entities, and rendered Markdown) |
-| `project_update` | Record `goal`, `decision`, `task`, `fact`, `note`, or `handoff` (auto-creates unknown projects; supports optimistic locking via `expected_version`) |
-| `project_recall` | Parallel search across canonical state, knowledge notes, activity log, and entities — separating authoritative truth from supporting history |
-| `project_forget` | Delete a stale `task`/`fact` or mark a `decision` as `superseded` (preserving history while keeping `project_brief` crisp) |
+| `project_brief` | Fetch a compact, token-budgeted snapshot (goal, pinned & active decisions, open tasks, facts, recent cross-agent log, top entities, and rendered Markdown) |
+| `project_update` | Record `goal`, `decision`, `task`, `fact`, `note`, or `handoff` (auto-creates projects; supports `pinned`, optimistic locking via `expected_version`, clean note replacement, and `similar_existing_keys` hints) |
+| `project_recall` | Parallel search across canonical state, knowledge notes, activity log, and entities; pass `project="*"` (or omit `project`) for cross-project search and `include_history: true` to attach prior revisions |
+| `project_forget` | Delete a stale `task`, `fact`, or `note`, or mark a `decision` as `superseded` (or `hard_delete: true`) |
 
 ### Resource & Prompt
 
@@ -225,23 +226,54 @@ You have shared Project memory via the `folio` MCP server.
 
 ---
 
-## CLI Reference
+## CLI & TUI Quick Reference
 
-Inspect, edit, rename, or export projects directly from your terminal:
+Inspect, curate, ingest, search, or back up projects directly from your terminal (see [docs/cli-reference.md](./docs/cli-reference.md) for every flag and option):
 
 ```bash
+# Project setup & repo-local .folio binding (lets you omit <slug> inside a repo)
 folio init tahiti --name "Tahiti" --goal "Sandboxed guest runtime for agents"
-folio list
+folio bind tahiti
+folio list --status all
+
+# Memory inspection, updates, history & cross-project search
 folio brief tahiti
+folio update tahiti "Use Streamable HTTP" --kind decision --key transport --pinned --rationale "Works across local & remote clients"
+folio recall tahiti "transport" --include-history
+folio search "Streamable HTTP"
+folio notes tahiti
+folio history tahiti decision transport
 folio log tahiti --limit 20
-folio update tahiti "Use Streamable HTTP" --kind decision --key transport --rationale "Works across local & remote clients"
-folio recall tahiti "transport"
 folio forget tahiti task old-task --reason "No longer needed"
+
+# Bulk document ingestion & interactive TUI inspector
+folio ingest tahiti ./docs --pattern "*.md" --recursive
+folio tui tahiti
+
+# Project lifecycle & operations
 folio rename tahiti --slug tahiti-v2 --name "Tahiti v2"
+folio archive tahiti-v2
+folio unarchive tahiti-v2
+folio backup --output ~/backups/folio.db
 folio export tahiti-v2 > PROJECT.md
+folio delete old-prototype --confirm
+
+# Token management (send SIGHUP to reload a running `folio serve` live)
 folio token create --name claude-code --save
+folio token list
+folio token revoke old-agent
 folio token hash "my-raw-secret"
 ```
+
+---
+
+## Documentation
+
+- **[CLI Reference](./docs/cli-reference.md)** — Complete command-by-command reference, flags, JSON output modes, and `.folio` binding behavior.
+- **[Project Lifecycle & Operations](./docs/project-lifecycle.md)** — Creating, renaming, archiving, deleting, WAL-safe SQLite backups, repo-local `.folio` bindings, bulk `folio ingest`, `/health` & `/ready` probes, and `SIGHUP` token rotation.
+- **[Memory Model, Search & Curation](./docs/memory-and-curation.md)** — Canonical state vs. notes vs. activity logs, pinned items, near-duplicate key hints, version history, cross-project search, and the interactive `folio tui` keybindings.
+- **[Running as a Background Service](./contrib/README.md)** — macOS `launchd` and Linux `systemd --user` templates.
+- **[Contributing](./CONTRIBUTING.md)** · **[Security](./SECURITY.md)** · **[Changelog](./CHANGELOG.md)**
 
 ---
 
