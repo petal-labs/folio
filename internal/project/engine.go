@@ -339,15 +339,17 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 				return nil, fmt.Errorf("%w: invalid decision status %q (supported: active, superseded)", ErrInvalidInput, in.Status)
 			}
 		}
+		fullKey := DecisionPrefix + key
+		pinned := e.resolvePinned(ctx, ns, fullKey, in.Pinned)
 		dec := Decision{
 			Key:       key,
 			Statement: content,
 			Rationale: strings.TrimSpace(in.Rationale),
 			Status:    status,
+			Pinned:    pinned,
 			Agent:     agent,
 			UpdatedAt: now,
 		}
-		fullKey := DecisionPrefix + key
 		setRes, err := e.setContextWithConflict(ctx, ns, fullKey, dec, agent, in.ExpectedVersion)
 		if err != nil {
 			return nil, err
@@ -355,6 +357,9 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		res.Key = key
 		res.Version = setRes.Version
 		res.PreviousVersion = setRes.PreviousVersion
+		if setRes.PreviousVersion == 0 {
+			res.SimilarExistingKeys = e.findSimilarKeys(ctx, ns, KindDecision, key, content)
+		}
 		e.bestEffortTouch(ctx, meta, agent, now)
 		e.bestEffortLog(ctx, ns, agent, string(KindDecision), key,
 			fmt.Sprintf("Decision [%s] (%s): %s", key, status, truncateInline(content, 180)))
@@ -380,16 +385,18 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		} else {
 			notes = content
 		}
+		fullKey := TaskPrefix + key
+		pinned := e.resolvePinned(ctx, ns, fullKey, in.Pinned)
 		task := Task{
 			Key:       key,
 			Title:     title,
 			Status:    status,
 			Notes:     notes,
 			Owner:     strings.TrimSpace(in.Owner),
+			Pinned:    pinned,
 			Agent:     agent,
 			UpdatedAt: now,
 		}
-		fullKey := TaskPrefix + key
 		setRes, err := e.setContextWithConflict(ctx, ns, fullKey, task, agent, in.ExpectedVersion)
 		if err != nil {
 			return nil, err
@@ -397,6 +404,9 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		res.Key = key
 		res.Version = setRes.Version
 		res.PreviousVersion = setRes.PreviousVersion
+		if setRes.PreviousVersion == 0 {
+			res.SimilarExistingKeys = e.findSimilarKeys(ctx, ns, KindTask, key, title)
+		}
 		e.bestEffortTouch(ctx, meta, agent, now)
 		e.bestEffortLog(ctx, ns, agent, string(KindTask), key,
 			fmt.Sprintf("Task [%s] (%s): %s", key, status, truncateInline(title, 180)))
@@ -406,14 +416,16 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		if err != nil {
 			return nil, err
 		}
+		fullKey := FactPrefix + key
+		pinned := e.resolvePinned(ctx, ns, fullKey, in.Pinned)
 		fact := Fact{
 			Key:       key,
 			Content:   content,
 			Category:  strings.TrimSpace(in.Category),
+			Pinned:    pinned,
 			Agent:     agent,
 			UpdatedAt: now,
 		}
-		fullKey := FactPrefix + key
 		setRes, err := e.setContextWithConflict(ctx, ns, fullKey, fact, agent, in.ExpectedVersion)
 		if err != nil {
 			return nil, err
@@ -421,6 +433,9 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		res.Key = key
 		res.Version = setRes.Version
 		res.PreviousVersion = setRes.PreviousVersion
+		if setRes.PreviousVersion == 0 {
+			res.SimilarExistingKeys = e.findSimilarKeys(ctx, ns, KindFact, key, content)
+		}
 		e.bestEffortTouch(ctx, meta, agent, now)
 		e.bestEffortLog(ctx, ns, agent, string(KindFact), key,
 			fmt.Sprintf("Fact [%s]: %s", key, truncateInline(content, 180)))
@@ -438,13 +453,24 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 				title = firstLineTitle(content, 80)
 			}
 		}
-		key, _ := resolveItemKey(in.Key, title)
+		key, err := resolveItemKey(in.Key, title)
+		if err != nil {
+			return nil, err
+		}
+
+		// Check whether a note with this canonical key already exists so we can replace it cleanly.
+		fullKey := NotePrefix + key
+		var prevDocID string
+		if prevRes, prevErr := e.client.Context().Get(ctx, ns, fullKey, nil); prevErr == nil && prevRes.Exists {
+			if prevIdx, decErr := decodeContextValue[noteIndexEntry](prevRes.Value); decErr == nil {
+				prevDocID = prevIdx.DocumentID
+			}
+		}
+
 		metaMap := map[string]string{
 			"agent": agent,
 			"kind":  string(KindNote),
-		}
-		if key != "" {
-			metaMap["key"] = key
+			"key":   key,
 		}
 		ingestRes, err := e.client.Knowledge().Ingest(ctx, ns, colID, content, &cortex.IngestOpts{
 			Title:       title,
@@ -455,28 +481,46 @@ func (e *Engine) Update(ctx context.Context, in UpdateInput) (*UpdateResult, err
 		if err != nil {
 			return nil, fmt.Errorf("ingest note: %w", err)
 		}
-		// Maintain a lightweight index entry so zero-embedding recall can still
-		// search notes via Knowledge.GetDocument without writing fake vectors.
-		if _, err := e.client.Context().Set(ctx, ns, NotePrefix+ingestRes.DocumentID, noteIndexEntry{
+
+		// Store canonical note index entry at note.<key> with optional optimistic concurrency.
+		setRes, err := e.setContextWithConflict(ctx, ns, fullKey, noteIndexEntry{
 			DocumentID: ingestRes.DocumentID,
 			Key:        key,
 			Title:      title,
 			Source:     "agent:" + agent,
 			Agent:      agent,
 			UpdatedAt:  now,
-		}, &cortex.ContextSetOpts{UpdatedBy: agent}); err != nil {
+		}, agent, in.ExpectedVersion)
+		if err != nil {
 			if delErr := e.client.Knowledge().DeleteDocument(ctx, ns, ingestRes.DocumentID); delErr != nil {
 				e.logger.Warn("failed to clean up orphaned note document after index write error",
 					"project", meta.Slug, "document_id", ingestRes.DocumentID, "err", delErr)
 			}
-			return nil, fmt.Errorf("index note metadata: %w", err)
+			return nil, err
+		}
+
+		// Delete the replaced document so stale chunks do not accumulate.
+		if prevDocID != "" && prevDocID != ingestRes.DocumentID {
+			if delErr := e.client.Knowledge().DeleteDocument(ctx, ns, prevDocID); delErr != nil && !errors.Is(delErr, cortex.ErrNotFound) {
+				e.logger.Warn("failed to delete replaced note document",
+					"project", meta.Slug, "key", key, "document_id", prevDocID, "err", delErr)
+			} else {
+				res.ReplacedDocumentID = prevDocID
+			}
 		}
 
 		res.Key = key
 		res.DocumentID = ingestRes.DocumentID
+		res.Version = setRes.Version
+		res.PreviousVersion = setRes.PreviousVersion
 		e.bestEffortTouch(ctx, meta, agent, now)
-		e.bestEffortLog(ctx, ns, agent, string(KindNote), key,
-			fmt.Sprintf("Note saved: %q (doc:%s)", title, ingestRes.DocumentID))
+		if res.ReplacedDocumentID != "" {
+			e.bestEffortLog(ctx, ns, agent, string(KindNote), key,
+				fmt.Sprintf("Note [%s] updated: %q (doc:%s)", key, title, ingestRes.DocumentID))
+		} else {
+			e.bestEffortLog(ctx, ns, agent, string(KindNote), key,
+				fmt.Sprintf("Note [%s] saved: %q (doc:%s)", key, title, ingestRes.DocumentID))
+		}
 
 	case KindHandoff:
 		key := strings.TrimSpace(in.Key)
@@ -545,7 +589,7 @@ func (e *Engine) resolveOrCreateProject(
 	return meta, true, nil
 }
 
-// Forget removes a stale task/fact or marks a decision as superseded (unless HardDelete is true).
+// Forget removes a stale task, fact, or note, or marks a decision as superseded (unless HardDelete is true).
 func (e *Engine) Forget(ctx context.Context, in ForgetInput) (*ForgetResult, error) {
 	meta, err := e.Resolve(ctx, in.Project)
 	if err != nil {
@@ -561,6 +605,34 @@ func (e *Engine) Forget(ctx context.Context, in ForgetInput) (*ForgetResult, err
 	ns := meta.Namespace
 	now := time.Now().UTC()
 
+	if kind == KindNote {
+		indexKey, docID, err := e.findNoteEntry(ctx, ns, key)
+		if err != nil {
+			return nil, err
+		}
+		if docID != "" {
+			if delErr := e.client.Knowledge().DeleteDocument(ctx, ns, docID); delErr != nil && !errors.Is(delErr, cortex.ErrNotFound) {
+				return nil, fmt.Errorf("delete note document: %w", delErr)
+			}
+		}
+		if err := e.client.Context().Delete(ctx, ns, indexKey, nil); err != nil && !errors.Is(err, cortex.ErrNotFound) {
+			return nil, err
+		}
+		e.bestEffortTouch(ctx, meta, agent, now)
+		logMsg := fmt.Sprintf("Note [%s] deleted", key)
+		if r := strings.TrimSpace(in.Reason); r != "" {
+			logMsg += ": " + truncateInline(r, 160)
+		}
+		e.bestEffortLog(ctx, ns, agent, "forget", key, logMsg)
+		return &ForgetResult{
+			Project: meta.Slug,
+			Kind:    KindNote,
+			Key:     key,
+			Action:  "deleted",
+			Agent:   agent,
+		}, nil
+	}
+
 	var fullKey string
 	switch kind {
 	case KindDecision:
@@ -570,7 +642,7 @@ func (e *Engine) Forget(ctx context.Context, in ForgetInput) (*ForgetResult, err
 	case KindFact:
 		fullKey = FactPrefix + key
 	default:
-		return nil, fmt.Errorf("%w: project_forget supports decision, task, or fact (got %q)", ErrInvalidInput, in.Kind)
+		return nil, fmt.Errorf("%w: project_forget supports decision, task, fact, or note (got %q)", ErrInvalidInput, in.Kind)
 	}
 
 	existing, err := e.client.Context().Get(ctx, ns, fullKey, nil)
@@ -621,6 +693,167 @@ func (e *Engine) Forget(ctx context.Context, in ForgetInput) (*ForgetResult, err
 		Action:  action,
 		Agent:   agent,
 	}, nil
+}
+
+// ListNotes returns all indexed notes in a project sorted by UpdatedAt descending.
+func (e *Engine) ListNotes(ctx context.Context, slug string) ([]NoteSummary, error) {
+	meta, err := e.Resolve(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := e.listAllKeys(ctx, meta.Namespace, NotePrefix)
+	if err != nil {
+		return nil, err
+	}
+	notes := make([]NoteSummary, 0, len(keys))
+	for _, k := range keys {
+		res, err := e.client.Context().Get(ctx, meta.Namespace, k, nil)
+		if err != nil || !res.Exists {
+			continue
+		}
+		idx, err := decodeContextValue[noteIndexEntry](res.Value)
+		if err != nil {
+			continue
+		}
+		keyName := idx.Key
+		if keyName == "" {
+			keyName = strings.TrimPrefix(k, NotePrefix)
+		}
+		updatedAt := idx.UpdatedAt
+		if updatedAt.IsZero() {
+			updatedAt = res.UpdatedAt
+		}
+		notes = append(notes, NoteSummary{
+			Key:        keyName,
+			DocumentID: idx.DocumentID,
+			Title:      idx.Title,
+			Source:     idx.Source,
+			Agent:      idx.Agent,
+			Version:    res.Version,
+			UpdatedAt:  updatedAt,
+		})
+	}
+	sort.Slice(notes, func(i, j int) bool {
+		if !notes[i].UpdatedAt.Equal(notes[j].UpdatedAt) {
+			return notes[i].UpdatedAt.After(notes[j].UpdatedAt)
+		}
+		return notes[i].Key < notes[j].Key
+	})
+	return notes, nil
+}
+
+// History returns the version history of a canonical project item (goal, decision, task, fact, or note).
+func (e *Engine) History(ctx context.Context, slug string, kind UpdateKind, key string, limit int) ([]HistoryEntry, error) {
+	meta, err := e.Resolve(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	fullKey, err := canonicalContextKey(kind, key)
+	if err != nil {
+		return nil, err
+	}
+	return e.readContextHistory(ctx, meta.Namespace, fullKey, limit)
+}
+
+func (e *Engine) readContextHistory(ctx context.Context, ns, fullKey string, limit int) ([]HistoryEntry, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	res, err := e.client.Context().History(ctx, ns, fullKey, &cortex.ContextHistoryOpts{
+		Limit: limit,
+	})
+	if err != nil {
+		if errors.Is(err, cortex.ErrNotFound) {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, fullKey)
+		}
+		return nil, err
+	}
+	entries := make([]HistoryEntry, 0, len(res.History))
+	for _, h := range res.History {
+		if h == nil {
+			continue
+		}
+		agent := strings.TrimSpace(h.UpdatedBy)
+		if agent == "" {
+			agent = extractAgentFromValue(h.Value)
+		}
+		entries = append(entries, HistoryEntry{
+			Version:   h.Version,
+			Operation: h.Operation,
+			Value:     h.Value,
+			Agent:     agent,
+			UpdatedAt: h.UpdatedAt,
+		})
+	}
+	return entries, nil
+}
+
+func canonicalContextKey(kind UpdateKind, rawKey string) (string, error) {
+	k := UpdateKind(strings.ToLower(strings.TrimSpace(string(kind))))
+	if k == KindGoal {
+		return MetaKey, nil
+	}
+	normKey, err := NormalizeKey(rawKey)
+	if err != nil {
+		return "", err
+	}
+	switch k {
+	case KindDecision:
+		return DecisionPrefix + normKey, nil
+	case KindTask:
+		return TaskPrefix + normKey, nil
+	case KindFact:
+		return FactPrefix + normKey, nil
+	case KindNote:
+		return NotePrefix + normKey, nil
+	default:
+		return "", fmt.Errorf("%w: history supports goal, decision, task, fact, or note (got %q)", ErrInvalidInput, kind)
+	}
+}
+
+func (e *Engine) findNoteEntry(ctx context.Context, ns, key string) (indexKey string, docID string, err error) {
+	directKey := NotePrefix + key
+	if res, getErr := e.client.Context().Get(ctx, ns, directKey, nil); getErr == nil && res.Exists {
+		idx, decErr := decodeContextValue[noteIndexEntry](res.Value)
+		if decErr == nil {
+			return directKey, idx.DocumentID, nil
+		}
+	}
+	// Fallback for legacy notes indexed under note.<docID>.
+	keys, err := e.listAllKeys(ctx, ns, NotePrefix)
+	if err != nil {
+		return "", "", err
+	}
+	for _, k := range keys {
+		res, getErr := e.client.Context().Get(ctx, ns, k, nil)
+		if getErr != nil || !res.Exists {
+			continue
+		}
+		idx, decErr := decodeContextValue[noteIndexEntry](res.Value)
+		if decErr != nil {
+			continue
+		}
+		if idx.Key == key || idx.DocumentID == key {
+			return k, idx.DocumentID, nil
+		}
+	}
+	return "", "", fmt.Errorf("%w: note %q does not exist", ErrNotFound, key)
+}
+
+func (e *Engine) resolvePinned(ctx context.Context, ns, fullKey string, explicit *bool) bool {
+	if explicit != nil {
+		return *explicit
+	}
+	res, err := e.client.Context().Get(ctx, ns, fullKey, nil)
+	if err != nil || !res.Exists {
+		return false
+	}
+	if m, ok := res.Value.(map[string]any); ok {
+		if p, ok := m["pinned"].(bool); ok {
+			return p
+		}
+	}
+	return false
 }
 
 // Log returns the most recent cross-agent activity entries for a project.

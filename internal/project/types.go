@@ -117,6 +117,7 @@ type Decision struct {
 	Rationale    string         `json:"rationale,omitempty"`
 	Status       DecisionStatus `json:"status"`
 	SupersededBy string         `json:"superseded_by,omitempty"`
+	Pinned       bool           `json:"pinned,omitempty"`
 	Version      int64          `json:"version,omitempty"`
 	Agent        string         `json:"agent,omitempty"`
 	UpdatedAt    time.Time      `json:"updated_at"`
@@ -129,6 +130,7 @@ type Task struct {
 	Status    TaskStatus `json:"status"`
 	Notes     string     `json:"notes,omitempty"`
 	Owner     string     `json:"owner,omitempty"`
+	Pinned    bool       `json:"pinned,omitempty"`
 	Version   int64      `json:"version,omitempty"`
 	Agent     string     `json:"agent,omitempty"`
 	UpdatedAt time.Time  `json:"updated_at"`
@@ -139,9 +141,38 @@ type Fact struct {
 	Key       string    `json:"key"`
 	Content   string    `json:"content"`
 	Category  string    `json:"category,omitempty"`
+	Pinned    bool      `json:"pinned,omitempty"`
 	Version   int64     `json:"version,omitempty"`
 	Agent     string    `json:"agent,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// NoteSummary describes a stored long-form project note.
+type NoteSummary struct {
+	Key        string    `json:"key"`
+	DocumentID string    `json:"document_id"`
+	Title      string    `json:"title"`
+	Source     string    `json:"source,omitempty"`
+	Agent      string    `json:"agent,omitempty"`
+	Version    int64     `json:"version,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// HistoryEntry captures a historical version of a canonical project item.
+type HistoryEntry struct {
+	Version   int64     `json:"version"`
+	Operation string    `json:"operation"`
+	Value     any       `json:"value,omitempty"`
+	Agent     string    `json:"agent,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// SimilarKeyHint warns that a newly created canonical key looks similar to an existing active key.
+type SimilarKeyHint struct {
+	Key     string `json:"key"`
+	Summary string `json:"summary"`
+	Version int64  `json:"version,omitempty"`
+	Agent   string `json:"agent,omitempty"`
 }
 
 // ActivityEntry represents a single entry in the project's cross-agent log.
@@ -195,41 +226,47 @@ type UpdateInput struct {
 	Owner           string
 	Category        string
 	Tags            []string
+	Pinned          *bool
 	Agent           string
 	ExpectedVersion *int64
 }
 
 // UpdateResult is returned by Engine.Update.
 type UpdateResult struct {
-	Project         string     `json:"project"`
-	Namespace       string     `json:"namespace"`
-	CreatedProject  bool       `json:"created_project,omitempty"`
-	Kind            UpdateKind `json:"kind"`
-	Key             string     `json:"key,omitempty"`
-	DocumentID      string     `json:"document_id,omitempty"`
-	Version         int64      `json:"version,omitempty"`
-	PreviousVersion int64      `json:"previous_version,omitempty"`
-	Agent           string     `json:"agent"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	Project             string           `json:"project"`
+	Namespace           string           `json:"namespace"`
+	CreatedProject      bool             `json:"created_project,omitempty"`
+	Kind                UpdateKind       `json:"kind"`
+	Key                 string           `json:"key,omitempty"`
+	DocumentID          string           `json:"document_id,omitempty"`
+	ReplacedDocumentID  string           `json:"replaced_document_id,omitempty"`
+	Version             int64            `json:"version,omitempty"`
+	PreviousVersion     int64            `json:"previous_version,omitempty"`
+	Agent               string           `json:"agent"`
+	UpdatedAt           time.Time        `json:"updated_at"`
+	SimilarExistingKeys []SimilarKeyHint `json:"similar_existing_keys,omitempty"`
 }
 
 // RecallOpts configures Engine.Recall.
 type RecallOpts struct {
-	Limit   int
-	Sources []string // subset of: state, notes, activity, entities
+	Limit          int
+	Sources        []string // subset of: state, notes, activity, entities
+	IncludeHistory bool
 }
 
 // CanonicalHit is an authoritative match from canonical Context state.
 type CanonicalHit struct {
-	Kind      string    `json:"kind"` // decision, task, fact
-	Key       string    `json:"key"`
-	Content   string    `json:"content"`
-	Status    string    `json:"status,omitempty"`
-	Rationale string    `json:"rationale,omitempty"`
-	Version   int64     `json:"version"`
-	Agent     string    `json:"agent,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Score     float64   `json:"score"`
+	Kind      string         `json:"kind"` // decision, task, fact
+	Key       string         `json:"key"`
+	Content   string         `json:"content"`
+	Status    string         `json:"status,omitempty"`
+	Rationale string         `json:"rationale,omitempty"`
+	Pinned    bool           `json:"pinned,omitempty"`
+	Version   int64          `json:"version"`
+	Agent     string         `json:"agent,omitempty"`
+	UpdatedAt time.Time      `json:"updated_at"`
+	Score     float64        `json:"score"`
+	History   []HistoryEntry `json:"history,omitempty"`
 }
 
 // NoteHit is a supporting match from the project's Knowledge store.

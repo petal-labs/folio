@@ -445,3 +445,254 @@ func TestMultiProjectActivityLogsDoNotCollide(t *testing.T) {
 		}
 	}
 }
+
+func TestSimilarKeyCollisionHints(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	// Initial decision: no similar existing keys.
+	res1, err := eng.Update(ctx, UpdateInput{
+		Project: "folio",
+		Kind:    KindDecision,
+		Key:     "storage-backend",
+		Content: "Use SQLite with WAL locally and pgvector for hosted deployments.",
+		Agent:   "claude-code",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res1.SimilarExistingKeys) != 0 {
+		t.Fatalf("expected no hints on first key, got %+v", res1.SimilarExistingKeys)
+	}
+
+	// Updating the exact same key should NOT trigger a collision warning.
+	resSame, err := eng.Update(ctx, UpdateInput{
+		Project: "folio",
+		Kind:    KindDecision,
+		Key:     "storage-backend",
+		Content: "Use SQLite with WAL locally and Postgres pgvector for hosted.",
+		Agent:   "codex",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resSame.SimilarExistingKeys) != 0 {
+		t.Fatalf("updating existing key should not emit collision hint, got %+v", resSame.SimilarExistingKeys)
+	}
+
+	// Creating a near-duplicate key should return storage-backend as a hint.
+	resDup, err := eng.Update(ctx, UpdateInput{
+		Project: "folio",
+		Kind:    KindDecision,
+		Key:     "storage-engine",
+		Content: "SQLite WAL locally and Postgres pgvector hosted",
+		Agent:   "opencode",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resDup.SimilarExistingKeys) == 0 || resDup.SimilarExistingKeys[0].Key != "storage-backend" {
+		t.Fatalf("expected similar key hint for storage-backend, got %+v", resDup.SimilarExistingKeys)
+	}
+
+	// Unrelated key should not trigger false warnings.
+	resUnrelated, err := eng.Update(ctx, UpdateInput{
+		Project: "folio",
+		Kind:    KindDecision,
+		Key:     "color-palette",
+		Content: "Use solarized dark theme for terminal output",
+		Agent:   "antigravity",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resUnrelated.SimilarExistingKeys) != 0 {
+		t.Fatalf("expected no hints for unrelated key, got %+v", resUnrelated.SimilarExistingKeys)
+	}
+}
+
+func TestNoteLifecycleUpdateListAndForget(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	// Create note with key "arch-spec".
+	n1, err := eng.Update(ctx, UpdateInput{
+		Project: "tahiti",
+		Kind:    KindNote,
+		Key:     "arch-spec",
+		Title:   "Architecture Spec v1",
+		Content: "Initial draft mentions firecracker microvms.",
+		Agent:   "claude-code",
+	})
+	if err != nil {
+		t.Fatalf("create note failed: %v", err)
+	}
+	if n1.DocumentID == "" || n1.Version != 1 {
+		t.Fatalf("unexpected note create result: %+v", n1)
+	}
+
+	// Update same key "arch-spec" -> replaces old doc cleanly.
+	n2, err := eng.Update(ctx, UpdateInput{
+		Project: "tahiti",
+		Kind:    KindNote,
+		Key:     "arch-spec",
+		Title:   "Architecture Spec v2",
+		Content: "Revised spec uses cloud-hypervisor instead.",
+		Agent:   "codex",
+	})
+	if err != nil {
+		t.Fatalf("replace note failed: %v", err)
+	}
+	if n2.ReplacedDocumentID != n1.DocumentID {
+		t.Fatalf("expected ReplacedDocumentID=%q, got %q", n1.DocumentID, n2.ReplacedDocumentID)
+	}
+	if n2.Version != 2 {
+		t.Fatalf("expected version 2, got %d", n2.Version)
+	}
+
+	// ListNotes should show only 1 note with updated title and version 2.
+	notes, err := eng.ListNotes(ctx, "tahiti")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 1 || notes[0].Key != "arch-spec" || notes[0].Title != "Architecture Spec v2" {
+		t.Fatalf("unexpected ListNotes output: %+v", notes)
+	}
+
+	// Recall should find new content ("cloud-hypervisor") and NOT stale replaced content ("firecracker").
+	rNew, err := eng.Recall(ctx, "tahiti", "cloud-hypervisor", &RecallOpts{Sources: []string{"notes"}})
+	if err != nil || len(rNew.Notes) != 1 {
+		t.Fatalf("expected 1 hit for cloud-hypervisor, got err=%v notes=%+v", err, rNew)
+	}
+	rOld, err := eng.Recall(ctx, "tahiti", "firecracker", &RecallOpts{Sources: []string{"notes"}})
+	if err != nil || len(rOld.Notes) != 0 {
+		t.Fatalf("expected 0 hits for replaced content firecracker, got err=%v notes=%+v", err, rOld)
+	}
+
+	// Forget note -> removes both document and index.
+	fRes, err := eng.Forget(ctx, ForgetInput{
+		Project: "tahiti",
+		Kind:    KindNote,
+		Key:     "arch-spec",
+		Reason:  "Moved to repo docs",
+		Agent:   "t3code",
+	})
+	if err != nil || fRes.Action != "deleted" {
+		t.Fatalf("Forget(note) failed: err=%v res=%+v", err, fRes)
+	}
+	notesAfter, err := eng.ListNotes(ctx, "tahiti")
+	if err != nil || len(notesAfter) != 0 {
+		t.Fatalf("expected 0 notes after forget, got err=%v notes=%+v", err, notesAfter)
+	}
+}
+
+func TestPinnedItemsSurviveBriefTruncation(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	pinTrue := true
+	if _, err := eng.Update(ctx, UpdateInput{
+		Project: "long-proj",
+		Kind:    KindDecision,
+		Key:     "core-invariant",
+		Content: "Never store plaintext bearer tokens on disk.",
+		Pinned:  &pinTrue,
+		Agent:   "claude-code",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add 28 newer unpinned decisions (> MaxBriefSectionItems = 25).
+	for i := range 28 {
+		if _, err := eng.Update(ctx, UpdateInput{
+			Project: "long-proj",
+			Kind:    KindDecision,
+			Key:     fmt.Sprintf("minor-dec-%02d", i),
+			Content: fmt.Sprintf("Minor choice %d", i),
+			Agent:   "codex",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	brief, err := eng.Brief(ctx, "long-proj", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !brief.DecisionsTruncated {
+		t.Fatal("expected DecisionsTruncated=true")
+	}
+	if len(brief.Decisions) != MaxBriefSectionItems {
+		t.Fatalf("expected %d decisions, got %d", MaxBriefSectionItems, len(brief.Decisions))
+	}
+	if brief.Decisions[0].Key != "core-invariant" || !brief.Decisions[0].Pinned {
+		t.Fatalf("expected pinned core-invariant first in brief, got %+v", brief.Decisions[0])
+	}
+	if !strings.Contains(brief.Markdown, "[pinned] **`core-invariant`**") {
+		t.Fatalf("expected [pinned] badge in markdown:\n%s", brief.Markdown)
+	}
+
+	// Updating core-invariant without specifying Pinned preserves pinned=true.
+	if _, err := eng.Update(ctx, UpdateInput{
+		Project: "long-proj",
+		Kind:    KindDecision,
+		Key:     "core-invariant",
+		Content: "Never store plaintext bearer tokens on disk (SHA-256 only).",
+		Agent:   "t3code",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	brief2, err := eng.Brief(ctx, "long-proj", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if brief2.Decisions[0].Key != "core-invariant" || !brief2.Decisions[0].Pinned {
+		t.Fatalf("expected pinned flag preserved across update, got %+v", brief2.Decisions[0])
+	}
+}
+
+func TestVersionHistoryAndRecallWithHistory(t *testing.T) {
+	ctx := context.Background()
+	eng := newTestEngine(t)
+
+	if _, err := eng.Update(ctx, UpdateInput{
+		Project: "hist-proj",
+		Kind:    KindDecision,
+		Key:     "transport",
+		Content: "Use stdio transport only",
+		Agent:   "claude-code",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Update(ctx, UpdateInput{
+		Project: "hist-proj",
+		Kind:    KindDecision,
+		Key:     "transport",
+		Content: "Use Streamable HTTP as default transport",
+		Agent:   "codex",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hist, err := eng.History(ctx, "hist-proj", KindDecision, "transport", 10)
+	if err != nil {
+		t.Fatalf("History failed: %v", err)
+	}
+	if len(hist) < 2 {
+		t.Fatalf("expected >=2 history versions, got %d: %+v", len(hist), hist)
+	}
+
+	recall, err := eng.Recall(ctx, "hist-proj", "Streamable HTTP", &RecallOpts{
+		Sources:        []string{"state"},
+		IncludeHistory: true,
+	})
+	if err != nil {
+		t.Fatalf("Recall with IncludeHistory failed: %v", err)
+	}
+	if len(recall.CanonicalState) != 1 {
+		t.Fatalf("expected 1 canonical hit, got %+v", recall.CanonicalState)
+	}
+	if len(recall.CanonicalState[0].History) < 2 {
+		t.Fatalf("expected >=2 history entries attached to canonical hit, got %+v", recall.CanonicalState[0].History)
+	}
+}
