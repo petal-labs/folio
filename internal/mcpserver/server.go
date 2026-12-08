@@ -13,8 +13,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
-
 	"github.com/petal-labs/cortex/v2/pkg/mcpauth"
+
 	"github.com/petal-labs/folio/internal/project"
 )
 
