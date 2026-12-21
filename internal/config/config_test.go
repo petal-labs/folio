@@ -339,3 +339,55 @@ func TestBackupSQLite(t *testing.T) {
 		t.Fatal("expected error when backing up PostgreSQL config")
 	}
 }
+
+func TestLoadInlineYAMLAndPrecedence(t *testing.T) {
+	t.Setenv("FOLIO_CONFIG", "")
+	t.Setenv("FOLIO_DATABASE_URL", "postgres://user:pass@pg.internal:5432/folio?sslmode=require")
+	t.Setenv("FOLIO_CONFIG_YAML", `
+server:
+  transport: http
+  host: 0.0.0.0
+  port: 9820
+  stateless: true
+auth:
+  enabled: true
+  tokens:
+    enabled: true
+    entries:
+      - name: claude-code
+        token_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+`)
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load from FOLIO_CONFIG_YAML failed: %v", err)
+	}
+	if cfg.ListenAddr() != "0.0.0.0:9820" || !cfg.Server.Stateless {
+		t.Fatalf("unexpected server config: %+v", cfg.Server)
+	}
+	if cfg.Cortex.DatabaseURL != "postgres://user:pass@pg.internal:5432/folio?sslmode=require" {
+		t.Fatalf("expected FOLIO_DATABASE_URL override, got %q", cfg.Cortex.DatabaseURL)
+	}
+	if len(cfg.Auth.Tokens.Entries) != 1 || cfg.Auth.Tokens.Entries[0].Name != "claude-code" {
+		t.Fatalf("unexpected token entries: %+v", cfg.Auth.Tokens.Entries)
+	}
+
+	// Explicit config file path must take precedence over FOLIO_CONFIG_YAML.
+	cfgFile := filepath.Join(t.TempDir(), "explicit.yaml")
+	if err := os.WriteFile(cfgFile, []byte("server:\n  port: 9999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fromFile, err := Load(cfgFile)
+	if err != nil {
+		t.Fatalf("Load with explicit path failed: %v", err)
+	}
+	if fromFile.Server.Port != 9999 {
+		t.Fatalf("expected explicit file port 9999, got %d", fromFile.Server.Port)
+	}
+
+	// Unknown fields in FOLIO_CONFIG_YAML must be rejected.
+	t.Setenv("FOLIO_CONFIG_YAML", "server:\n  bogus_field: true\n")
+	if _, err := Load(""); err == nil {
+		t.Fatal("expected error for unknown field in FOLIO_CONFIG_YAML")
+	}
+}

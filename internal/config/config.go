@@ -116,8 +116,9 @@ func defaultHomeDir() string {
 	return "."
 }
 
-// Load reads configuration from path (or FOLIO_CONFIG / ~/.folio/config.yaml).
-// If the default config file does not exist, DefaultConfig is returned without error.
+// Load reads configuration from path (or FOLIO_CONFIG / FOLIO_CONFIG_YAML / ~/.folio/config.yaml).
+// If neither an explicit config file nor FOLIO_CONFIG_YAML is set and the default
+// config file does not exist, DefaultConfig is returned without error.
 func Load(path string) (*Config, error) {
 	cfg := DefaultConfig()
 
@@ -126,25 +127,40 @@ func Load(path string) (*Config, error) {
 		explicit = strings.TrimSpace(os.Getenv("FOLIO_CONFIG"))
 	}
 
-	configPath := explicit
-	if configPath == "" {
-		configPath = DefaultConfigPath()
+	var (
+		data       []byte
+		sourceName string
+	)
+
+	if explicit == "" {
+		if inlineYAML := os.Getenv("FOLIO_CONFIG_YAML"); strings.TrimSpace(inlineYAML) != "" {
+			data = []byte(inlineYAML)
+			sourceName = "FOLIO_CONFIG_YAML"
+		}
 	}
 
-	data, err := os.ReadFile(expandHome(configPath))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && explicit == "" {
-			applyEnvOverrides(cfg)
-			return cfg, cfg.Validate()
+	if sourceName == "" {
+		configPath := explicit
+		if configPath == "" {
+			configPath = DefaultConfigPath()
 		}
-		return nil, fmt.Errorf("read config %q: %w", configPath, err)
+		var err error
+		data, err = os.ReadFile(expandHome(configPath))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && explicit == "" {
+				applyEnvOverrides(cfg)
+				return cfg, cfg.Validate()
+			}
+			return nil, fmt.Errorf("read config %q: %w", configPath, err)
+		}
+		sourceName = configPath
 	}
 
 	if len(bytes.TrimSpace(data)) > 0 {
 		dec := yaml.NewDecoder(bytes.NewReader(data))
 		dec.KnownFields(true)
 		if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("parse config %q: %w", configPath, err)
+			return nil, fmt.Errorf("parse config %q: %w", sourceName, err)
 		}
 	}
 
