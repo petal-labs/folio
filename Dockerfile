@@ -4,6 +4,11 @@ ARG GO_VERSION=1.25
 
 FROM golang:${GO_VERSION}-bookworm AS builder
 
+# sqlite-vec-go-bindings/cgo includes <sqlite3.h> at compile time.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libsqlite3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /src
 
 # Download dependencies first for better layer caching.
